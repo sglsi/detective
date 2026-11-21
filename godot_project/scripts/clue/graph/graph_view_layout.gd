@@ -14,6 +14,10 @@ var owner: GraphViewController
 ## 由 graph_view_edge._add_edge 在 _rebuild_graph 前点亮，_compute_layout 内消费后归位。
 var _relayout_on_edge := false
 
+## X04 断环日志去重（2026-11-21）：_build_parent_of 会被 _descendants 反复重算，
+## 旧存档带环时每算一次都打一条；记录断边签名，仅签名变化（先有环→无环 / 环结构变）时打印一次。
+var _cycle_cut_sig: String = ""
+
 ## 测量前置复用的临时 Label（加入 _canvas 树以解析默认字体/主题）：
 ## 布局期（视图尚未建）用它与 _make_node 同口径的字体度量即时测算节点真实高度。
 var _meas_lab: Label = null
@@ -2094,6 +2098,21 @@ func _build_parent_of() -> Dictionary:
 				_kept.append(_p)
 			if _kept.is_empty():
 				parent_cand.erase(_pc)
+	# === X04 断环兜底（2026-11-21）===
+	# 旧存档/漏网环：connect_nodes 已拦截新建环，但环检测上线前落库的环边（如 H1↔c1 2-环）
+	# 会令 parent_cand 互指 → 入度恒≥1 拓扑队列空、depth 推不出、布局递归爆栈
+	# （bee529c 实测：build 10637ms + 8×SCRIPT ERROR Stack overflow）。
+	# 在 person_anchored 计算与拓扑排序之前剔掉回边，parent_cand 恢复为 DAG，后续流程照常走。
+	var _cut: Array = RelationCycle.break_cycles(parent_cand)
+	var _pairs: Array = []
+	for _c in _cut:
+		_pairs.append("%s<-%s" % [str(_c.get("child", "")), str(_c.get("parent", ""))])
+	_pairs.sort()
+	var _sig: String = ",".join(_pairs)
+	if _sig != _cycle_cut_sig:
+		_cycle_cut_sig = _sig
+		if _sig != "":
+			print("[GraphViewLayout] 检测到关系环，已断边 %d 条：%s" % [_cut.size(), _sig])
 	# === 2026-09-05 修复：多选父时优先接入「人物锚定」链，避免共享推断被随意挂到无 target 的
 	# 独立结论，导致「人物→结论→推断→线索」整链断裂、拖人物根时下游不跟随（用户报 bug 根因）。===
 	# 1) person_anchored：人物本身 + 带 target 的结论 + 沿父链可达人物的节点（多轮传播）

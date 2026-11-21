@@ -24,6 +24,14 @@ func connect_nodes(from_id: String, to_id: String, kind: String, color_key: Stri
 		else:
 			resolved = "relate"
 	var ck := color_key if color_key != "" else _kind_to_key(resolved)
+	# X04 建边拦截：support/target 会进 _build_parent_of 布局树，禁止连成闭环（会互指成环、
+	# depth 推不出、布局递归爆栈——bee529c 实测 build 10637ms + 8×Stack overflow）。
+	# relate/oppose/contradict 不进布局树，允许成环。connect_nodes 是唯一建边入口，落库前拦截。
+	if (resolved == "support" or resolved == "target") \
+			and RelationCycle.would_create_cycle(owner._relations, from_id, to_id):
+		if owner._graph_view and is_instance_valid(owner._graph_view):
+			owner._graph_view._toast_msg("不能连成闭环：这条关系会让推理链绕回自己")
+		return false
 	owner._relations.append({"from": from_id, "to": to_id, "kind": resolved, "color_key": ck, "dashed": dashed})
 	_refresh_relations()
 	owner._state_ctl._persist_state()
