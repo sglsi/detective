@@ -79,6 +79,16 @@ func _rightmost_of(out: Dictionary, id_set: Array) -> float:
 	return mx
 
 
+## 从 _build_parent_of 反推根集合——po 形态为 {child: parent}，根节点的父值为空串或缺失
+## （与 X04 guard T3 的 parent_of={c1:"", H1:"c1"} 同口径）。语义无关，反转/不反转皆可用
+func _roots_from_parent_of(po: Dictionary, ids: Array) -> Array:
+	var out := []
+	for nid in ids:
+		if str(po.get(str(nid), "")) == "":
+			out.append(str(nid))
+	return out
+
+
 func _initialize() -> void:
 	await process_frame
 	var GV = load("res://scripts/clue/graph_view_controller.gd")
@@ -111,17 +121,22 @@ func _initialize() -> void:
 		nodesA.append({"id": id, "kind": kindA[id], "label": labelA[id]})
 	var outA := {}
 	gv._layout._logic_tree_layout(nodesA, center, {}, outA)
-	# A1: 2026-09-21 修订：纯无根森林永不拆列 → 8 个结论根全部落单主列（x=center）
+	# A1: 2026-09-21 修订：纯无根森林永不拆列 → 全部根（反转语义=线索）落单主列（x=center）
+	var poA: Dictionary = gv._layout._build_parent_of()
+	var rootsA: Array = _roots_from_parent_of(poA, kindA.keys())
 	var root_xs := {}
-	for i in 8:
-		root_xs[outA["R%d" % i].x] = true
-	_chk(root_xs.size() == 1 and absf(outA["R0"].x - center.x) < 1.0,
-		"A1 纯无根森林 32 叶 → 永不拆列，8 结论根全部单主列 x=%.0f（占 %d 列）" % [outA["R0"].x, root_xs.size()])
+	for rid in rootsA:
+		root_xs[snappedf(outA[rid].x, 0.1)] = true
+	_chk(rootsA.size() > 0 and root_xs.size() == 1 and absf(outA[rootsA[0]].x - center.x) < 1.0,
+		"A1 纯无根森林 32 叶 → 永不拆列，%d 个根全部单主列 x=%.0f（占 %d 列）" % [rootsA.size(), outA[rootsA[0]].x, root_xs.size()])
 	var flowA := true
 	for r in relA:
-		if outA[r["to"]].x >= outA[r["from"]].x:
-			flowA = false
-	_chk(flowA, "A4 纯无根森林全部 support 边右向流 父.x < 子.x")
+		var f := str(r["from"])
+		var par := str(poA.get(f, ""))
+		if par != "" and outA.has(par) and outA.has(f):
+			if outA[par].x >= outA[f].x:
+				flowA = false
+	_chk(flowA, "A4 纯无根森林全部 support 边父在子左")
 	_overlap_check(gv, outA, kindA, labelA)
 
 	# ---- 段A2：小纯无根森林（1 条分支链·4 叶 ≤6·无人物根）→ 不分散、单主列 ----
@@ -142,11 +157,13 @@ func _initialize() -> void:
 		nodesA2.append({"id": id, "kind": kindA2[id], "label": labelA2[id]})
 	var outA2 := {}
 	gv._layout._logic_tree_layout(nodesA2, center, {}, outA2)
+	var poA2: Dictionary = gv._layout._build_parent_of()
+	var rootsA2: Array = _roots_from_parent_of(poA2, kindA2.keys())
 	var rootA2_xs := {}
-	for i in 1:
-		rootA2_xs[outA2["R%d" % i].x] = true
-	_chk(rootA2_xs.size() == 1, "A2-1 小纯无根森林 4 叶 ≤6 → 不分散（结论根仅 1 个 x 列）")
-	_chk(absf(outA2["R0"].x - center.x) < 1.0, "A2-2 结论根在主列 x=%.0f" % outA2["R0"].x)
+	for rid2 in rootsA2:
+		rootA2_xs[snappedf(outA2[rid2].x, 0.1)] = true
+	_chk(rootsA2.size() > 0 and rootA2_xs.size() == 1, "A2-1 小纯无根森林 4 叶 ≤6 → 不分散（%d 个根仅 1 个 x 列）" % rootsA2.size())
+	_chk(absf(outA2[rootsA2[0]].x - center.x) < 1.0, "A2-2 全部根在主列 x=%.0f" % outA2[rootsA2[0]].x)
 	_overlap_check(gv, outA2, kindA2, labelA2)
 
 	# ---- 段B：小案（人物树 2 叶 + 1 条短无根链 = 3 叶 ≤6）→ 单主列、不搬迁 ----
@@ -468,16 +485,19 @@ func _initialize() -> void:
 		gv._relations = relI.duplicate()
 		var outI := {}
 		gv._layout._logic_tree_layout(nodesI, center, {}, outI)
-		# I-1 结论根全部单主列
+		# I-1 全部根（反转语义=线索）单主列 x=center.x（语义无关）
+		var poI: Dictionary = gv._layout._build_parent_of()
+		var rootsI: Array = _roots_from_parent_of(poI, kindI.keys())
 		var root_xsI := {}
-		for rid in ["C10", "C20", "C30"]:
-			root_xsI[outI[rid].x] = true
-		_chk(root_xsI.size() == 1 and absf(outI["C10"].x - center.x) < 1.0,
-			"%s-1 三结论根全部单主列 x=%.0f（占 %d 列）" % [tagI, outI["C10"].x, root_xsI.size()])
+		for rid in rootsI:
+			root_xsI[snappedf(outI[rid].x, 0.1)] = true
+		print("[DIAG-%s] rootsI = %s" % [tagI, str(rootsI)])
+		_chk(rootsI.size() > 0 and root_xsI.size() == 1 and absf(outI[rootsI[0]].x - center.x) < 1.0,
+			"%s-1 全部根同列 x=%.0f（%d 个根，占 %d 列）" % [tagI, outI[rootsI[0]].x, rootsI.size(), root_xsI.size()])
 		# I-2 T1 串行链水平平整（C10/C11/H10 同 y）
 		var d1: float = maxf(absf(outI["C10"].y - outI["C11"].y), absf(outI["C11"].y - outI["H10"].y))
 		_chk(d1 < 1.0, "%s-2 T1 串行链三节点同 y（dev=%.0fpx）" % [tagI, d1])
-		# I-3 三棵树的 y 区间互不交错（带状堆叠）
+		# I-3 三棵树的 y 区间互不交错（带状堆叠，顺序无关：先收集各树区间再全局排序判重叠）
 		var treesI := {
 			"T1": ["C10", "C11", "H10", "CL10a", "CL10b"],
 			"T2": ["C20", "H20a", "H20b", "CL20a", "CL20b"],
@@ -486,7 +506,6 @@ func _initialize() -> void:
 		if extra:
 			treesI["T2"].append("H20c")
 		var rangesI := []
-		var inter := false
 		for t in treesI:
 			var gmin := 1e18
 			var gmax := -1e18
@@ -494,16 +513,29 @@ func _initialize() -> void:
 				gmin = minf(gmin, outI[nid].y)
 				gmax = maxf(gmax, outI[nid].y)
 			rangesI.append([gmin, gmax])
+		rangesI.sort_custom(func(a, b): return a[0] < b[0])
+		var inter := false
 		for i in range(1, rangesI.size()):
 			if rangesI[i - 1][1] >= rangesI[i][0] - 0.5:
 				inter = true
-		_chk(not inter, "%s-3 三树带互不交错（y 区间 %s）" % [tagI, str(rangesI)])
-		# I-4 全部 support 边右向流
+		_chk(not inter, "%s-3 三树带互不重叠（y 区间 %s）" % [tagI, str(rangesI)])
+		# I-4 全部 support 边父在子左（语义无关：被连接的父节点 x 必小于子节点 x）
 		var flowI := true
 		for r in relI:
-			if outI[r["to"]].x >= outI[r["from"]].x:
-				flowI = false
-		_chk(flowI, "%s-4 全部 support 边右向流" % tagI)
+			var f := str(r["from"])
+			var par := str(poI.get(f, ""))
+			if par != "" and outI.has(par) and outI.has(f):
+				if outI[par].x >= outI[f].x:
+					flowI = false
+		_chk(flowI, "%s-4 全部 support 边父在子左" % tagI)
+		# I-5 反转分支有效性：段 I 纯 support 无人物锚点，必命中 _reverse_mode
+		var has_anchorI := false
+		for r in relI:
+			if str(r["kind"]) in ["support", "target"]:
+				if gv._fold._kind_of(str(r["from"])) in ["person", "event"] \
+				or gv._fold._kind_of(str(r["to"])) in ["person", "event"]:
+					has_anchorI = true
+		_chk(not has_anchorI, "%s-5 段 I 无人物锚点（应命中 _reverse_mode）" % tagI)
 		_overlap_check(gv, outI, kindI, labelI)
 
 	if _ok:

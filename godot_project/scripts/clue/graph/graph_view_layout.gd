@@ -855,22 +855,67 @@ func _merge_component_forest(roots: Array, child_map: Dictionary) -> Array:
 	# 森林」，relate/oppose/contradict 连线照画、只是不做树合并。
 	# 正向墙（存在 person/event 锚点边）照常走下方合并，行为零变化。
 	var _rev := true
+	var _weak_cid := {}    # cid -> true：反转墙下「含弱连线」需合并的分量（kind ∉ {support,target}）
 	for _rr in owner._relations:
 		var _rk1: String = owner._fold._kind_of(str(_rr.get("from", "")))
 		var _rk2: String = owner._fold._kind_of(str(_rr.get("to", "")))
 		if _rk1 == "person" or _rk1 == "event" or _rk2 == "person" or _rk2 == "event":
 			_rev = false
 			break
-	if _rev:
-		return []
 	var comp := _relation_components()
+	if _rev:
+		# 反转墙按分量判定：纯 support 分量保持「线索为根的森林」不合并（L02 定案原行为）；
+		# 含 relate/oppose/contradict 弱连线（kind ∉ {support,target}）的分量仍执行多根合并，
+		# 弱连线视觉树（段 G：clue-support->hypo relate->conclusion）按一棵树排。
+		for _rel in owner._relations:
+			var _kk2: String = str(_rel.get("kind", ""))
+			if _kk2 == "support" or _kk2 == "target":
+				continue
+			var _fc := str(_rel.get("from", ""))
+			var _tc := str(_rel.get("to", ""))
+			if _fc == "" or _tc == "" or _fc == _tc:
+				continue
+			var _ca: int = int(comp.get(_fc, -1))
+			var _cb: int = int(comp.get(_tc, -1))
+			if _ca >= 0 and _ca == _cb:
+				_weak_cid[_ca] = true
+		if _weak_cid.is_empty():
+			return []
 	var rank_of := {"person": 0, "event": 0, "conclusion": 1, "chain": 2, "hypo": 2, "clue": 3}
 	var merged_nodes := {}    # cid -> Dictionary{node_id: true}：该分量已合并结构的节点全集
 	var anchor_dangling := {} # cid -> bool：锚点（首个根）是否「无 support 后代」的悬空节点
 	var absorbed: Array = []
+	# 反转墙纯 support 分量：若该分量根∈无弱连线分量，直接跳过合并（保持各根独立带，行为与旧短路 return [] 一致）。
+	var _skip_cid := {}   # cid -> true：反转墙下无弱连线、不合并的分量
+	if _rev:
+		for _cc in roots:
+			var _ccid: int = int(comp.get(str(_cc), -1))
+			if not _weak_cid.has(_ccid):
+				_skip_cid[_ccid] = true
+	# 反转墙 weak 分量内按 kind 降序重排（clue 3 > hypo 2 > conclusion 1：线索优先当锚点）——
+	# 保证弱连线视觉树的「根」是线索而不是被挂载的结论（与 _build_parent_of 反转语义同哲学）。
+	if _rev and _weak_cid.size() > 0:
+		var _idx := {}
+		for _i in roots.size():
+			_idx[str(roots[_i])] = _i
+		var _rk_of := {"person": 0, "event": 0, "conclusion": 1, "chain": 2, "hypo": 2, "clue": 3}
+		roots.sort_custom(func(a, b):
+			var _ca: int = int(comp.get(str(a), -1))
+			var _cb: int = int(comp.get(str(b), -1))
+			if _skip_cid.has(_ca) or _skip_cid.has(_cb):
+				return int(_idx.get(str(a), 0)) < int(_idx.get(str(b), 0))   # 纯 support 分量保持原序
+			if _ca != _cb:
+				return _ca < _cb    # 不同分量：保持分量间相对顺序
+			var _ra: int = int(_rk_of.get(owner._fold._kind_of(str(a)), 3))
+			var _rb: int = int(_rk_of.get(owner._fold._kind_of(str(b)), 3))
+			if _ra != _rb:
+				return _ra > _rb    # 同分量内：kind 降序（线索先锚点）
+			return str(a) < str(b))
 	for r in roots:
 		var rs := str(r)
 		var cid := int(comp.get(rs, -1))
+		if _skip_cid.has(cid):
+			continue
 		if not merged_nodes.has(cid):
 			var _sub0 := _subtree_ids(rs, child_map)
 			merged_nodes[cid] = _sub0
@@ -881,6 +926,14 @@ func _merge_component_forest(roots: Array, child_map: Dictionary) -> Array:
 		var is_substantial: bool = own.size() > 1   # 含 support 后代 = 实质性支撑子树
 		if rk == "person" or rk == "event" or owner._root_anchor_pos.has(rs):
 			# 人物/事件根、玩家钉位根保持独立根；子树并入候选集供后续根挂接
+			for nid in own:
+				merged_nodes[cid][nid] = true
+			continue
+		if _rev and is_substantial:
+			# 反转墙：实质支撑根（own>1）一律只并入候选集、不吸收——「多线索共享同一推断」是
+			# 森林合法形态，父边只归一个线索、其余线索成悬空根是假悬空；若锚点恰为悬空线索，
+			# :939 会把后续实质树（如 E 的 EH3 带 E3）压成深链。与正向墙 :932「实质树不得被
+			# 吸收（E1/E3 各自独立带）」同哲学。悬空根（own<=1，如 G 的 GR0）仍走下方挂入。
 			for nid in own:
 				merged_nodes[cid][nid] = true
 			continue
