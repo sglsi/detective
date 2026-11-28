@@ -243,10 +243,14 @@ func _test_d06():
 func _test_d07():
 	# NORMAL = mislead_chance = 0.3
 	var orig_chance := _get_difficulty_mislead()
-	var d0_0 := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
+	var d_in := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
+	# 先切 EASY 制造跨值，避免「进入前已是 NORMAL → 断言恒真」的空洞
+	_set_easy_mode()
+	var d_e := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
+	_p("D07 前置：已切到 EASY", d_e == 0, "难度 %d" % d_e)
 	_set_normal_mode()
-	var d0_1 := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
-	_p("D07 难度真实切换 NORMAL", d0_1 == 1, "难度 %d → %d" % [d0_0, d0_1])
+	var d_n := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
+	_p("D07 切换生效：EASY(0) → NORMAL(1)", d_n == 1, "难度 %d → %d" % [d_e, d_n])
 	var d: Dictionary = Chains.build_wall_dict("CH01M")
 	var hypos: Array = d.get("battlefield", {}).get("hypotheses", [])
 	var correct_count := 0
@@ -257,8 +261,8 @@ func _test_d07():
 		else:
 			false_count += 1
 	_restore_difficulty(orig_chance)
-	var d0_r := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
-	_p("D07 难度已恢复", d0_r == d0_0, "恢复后 %d（进入前 %d）" % [d0_r, d0_0])
+	var d_r := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
+	_p("D07 难度已恢复", d_r == d_in, "恢复后 %d（进入前 %d）" % [d_r, d_in])
 	# CH01M 应当有干扰项（correct:false 的 hypothesis）
 	_p("NORMAL 模式下 CH01M 含干扰假设", false_count > 0,
 		"正确 %d / 干扰 %d" % [correct_count, false_count])
