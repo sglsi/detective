@@ -6,6 +6,7 @@ const Eval = preload("res://scripts/clue/wall_branch_evaluator.gd")
 
 var _ok: int = 0
 var _fail: int = 0
+var _orig_difficulty: int = -1  # D06/D07 切换前的最初难度，_restore_difficulty 恢复用
 
 func _init():
 	call_deferred("_run")
@@ -218,7 +219,10 @@ func _test_d06():
 	# EASY = mislead_chance <= 0
 	# 验证 build_wall_dict 中 hypothesis 无 correct=false
 	var orig_chance := _get_difficulty_mislead()
+	var d0_0 := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
 	_set_easy_mode()
+	var d0_1 := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
+	_p("D06 难度真实切换 EASY", d0_1 == 0, "难度 %d → %d" % [d0_0, d0_1])
 	var d: Dictionary = Chains.build_wall_dict("CH01W")
 	var hypos: Array = d.get("battlefield", {}).get("hypotheses", [])
 	var has_false := false
@@ -228,6 +232,8 @@ func _test_d06():
 			has_false = true
 			false_count += 1
 	_restore_difficulty(orig_chance)
+	var d0_r := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
+	_p("D06 难度已恢复", d0_r == d0_0, "恢复后 %d（进入前 %d）" % [d0_r, d0_0])
 	_p("EASY 模式下 CH01W 不含干扰假设", not has_false,
 		"干扰项数: %d / 总数 %d" % [false_count, hypos.size()])
 
@@ -237,7 +243,10 @@ func _test_d06():
 func _test_d07():
 	# NORMAL = mislead_chance = 0.3
 	var orig_chance := _get_difficulty_mislead()
+	var d0_0 := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
 	_set_normal_mode()
+	var d0_1 := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
+	_p("D07 难度真实切换 NORMAL", d0_1 == 1, "难度 %d → %d" % [d0_0, d0_1])
 	var d: Dictionary = Chains.build_wall_dict("CH01M")
 	var hypos: Array = d.get("battlefield", {}).get("hypotheses", [])
 	var correct_count := 0
@@ -248,6 +257,8 @@ func _test_d07():
 		else:
 			false_count += 1
 	_restore_difficulty(orig_chance)
+	var d0_r := int(AutoloadUtil.get_autoload("DifficultyManager").get("current_difficulty"))
+	_p("D07 难度已恢复", d0_r == d0_0, "恢复后 %d（进入前 %d）" % [d0_r, d0_0])
 	# CH01M 应当有干扰项（correct:false 的 hypothesis）
 	_p("NORMAL 模式下 CH01M 含干扰假设", false_count > 0,
 		"正确 %d / 干扰 %d" % [correct_count, false_count])
@@ -384,16 +395,24 @@ func _get_difficulty_mislead() -> float:
 func _set_easy_mode():
 	var dm: Node = AutoloadUtil.get_autoload("DifficultyManager")
 	if dm != null:
+		if _orig_difficulty < 0:
+			_orig_difficulty = int(dm.get("current_difficulty"))
 		dm.set_difficulty(0)  # EASY
 
 func _set_normal_mode():
 	var dm: Node = AutoloadUtil.get_autoload("DifficultyManager")
 	if dm != null:
+		if _orig_difficulty < 0:
+			_orig_difficulty = int(dm.get("current_difficulty"))
 		dm.set_difficulty(1)  # NORMAL
 
 func _restore_difficulty(val: float):
-	# 探针环境不恢复无所谓
-	pass
+	# set_difficulty 会连带改 mislead_chance 等多个参数，只恢复 mislead_chance 不够，
+	# 所以这里忽略传入的 val，直接恢复最初难度等级本身
+	var dm: Node = AutoloadUtil.get_autoload("DifficultyManager")
+	if dm != null and _orig_difficulty >= 0:
+		dm.set_difficulty(_orig_difficulty)
+		_orig_difficulty = -1
 
 # ============================================================
 # D11: build_wall_dict 幂等
