@@ -376,17 +376,20 @@ func _has_gate_clue_ids(d: Dictionary) -> bool:
 	return false
 
 func _get_difficulty_mislead() -> float:
-	if Engine.has_singleton("DifficultyManager"):
-		return Engine.get_singleton("DifficultyManager").mislead_chance
+	var dm: Node = AutoloadUtil.get_autoload("DifficultyManager")
+	if dm != null:
+		return float(dm.get("mislead_chance"))
 	return -1.0
 
 func _set_easy_mode():
-	if Engine.has_singleton("DifficultyManager"):
-		Engine.get_singleton("DifficultyManager").set_difficulty(0)  # EASY
+	var dm: Node = AutoloadUtil.get_autoload("DifficultyManager")
+	if dm != null:
+		dm.set_difficulty(0)  # EASY
 
 func _set_normal_mode():
-	if Engine.has_singleton("DifficultyManager"):
-		Engine.get_singleton("DifficultyManager").set_difficulty(1)  # NORMAL
+	var dm: Node = AutoloadUtil.get_autoload("DifficultyManager")
+	if dm != null:
+		dm.set_difficulty(1)  # NORMAL
 
 func _restore_difficulty(val: float):
 	# 探针环境不恢复无所谓
