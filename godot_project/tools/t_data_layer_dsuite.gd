@@ -427,7 +427,7 @@ func _restore_difficulty(val: float):
 # ============================================================
 func _test_d11():
 	# 前置：DifficultyManager 必须经 autoload 正确可达
-	# （Engine.has_singleton 对 autoload 恒 false，本套件 D06/D07 旧辅助即因此失效，不沿用）
+	# （Engine.has_singleton 对 autoload 恒 false，须用 AutoloadUtil.get_autoload 取 autoload 节点）
 	var dm: Node = AutoloadUtil.get_autoload("DifficultyManager")
 	if dm == null:
 		_p("D11.0 前置：DifficultyManager autoload 可达", false,

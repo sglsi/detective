@@ -4,9 +4,8 @@ extends SceneTree
 ## 有矛盾：0.90→2 SUPPORTED（不判 VERIFIED）/ 0.60→0 CONTRADICTORY / 0.30→0 CONTRADICTORY / 0.10→1 INSUFFICIENT
 ## 铁律（有矛盾时四档）：r<0.25→INSUFFICIENT(1)；0.25≤r<0.80→CONTRADICTORY(0)；r≥0.80→SUPPORTED(2)；永不判 VERIFIED(3)。
 ## 运行：godot --headless --script res://tools/test_reasoning_wall_verdict.gd --path <godot_project>
-## 注意：2026-11-18 由「直实例化 reasoning_wall 测死字段 _associated/_contradicting」重写。
-## 旧实现走 reasoning_wall.get_verdict() 的 null-state 兜底（恒 INSUFFICIENT），`_associated/_contradicting`
-## 是「裁定 3」重构前的死字段（无人消费），且旧预期「有矛盾→0」与权威口径冲突。现直测 VerdictRules 单一事实源。
+## 直测 VerdictRules.verdict_of 单一事实源：reasoning_wall 直实例化时 _state_ctl==null，
+## get_verdict() 命中 null 兜底恒返回 INSUFFICIENT，不能作判定实测；_associated/_contradicting 无人消费。
 
 const VR := preload("res://scripts/clue/verdict_rules.gd")
 

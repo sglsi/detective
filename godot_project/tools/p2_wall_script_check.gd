@@ -5,7 +5,6 @@ extends SceneTree
 #   - Verdict 四态枚举值：CONTRADICTORY=0 / INSUFFICIENT=1 / SUPPORTED=2 / VERIFIED=3
 #   - get_verdict() 判定逻辑：矛盾红线优先级最高；关联数驱动 SUPPORTED/VERIFIED
 # 通过哨兵：打印 "推理墙校验通过"（run_ci.sh 以此判定）
-# 注：本文件未经 Godot 实跑验证（当前环境 shell 被沙箱拦截），请在本地运行确认。
 
 var failures: Array[String] = []
 
