@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # P3 模块化 CI 编排：后端(Node) + Godot(headless) + Python 三套测试串联，防回归。
-# 用法：bash scripts/run_ci.sh
+# 用法：GODOT_BIN=<本地 godot binary> bash scripts/run_ci.sh
+#
+# 分层约定：
+#   本脚本（全量档）：提交前 / CI 跑，覆盖全部 Godot + 后端 + Python 套件（含核心 4 套件）
+#   godot_project/tools/run_all_checks.sh（快速自检档）：改完代码立刻跑，核心 4 套件，目标 < 30s
+#   新增核心套件时，两边都要登记
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GODOT="${GODOT_BIN:-godot}"
@@ -31,7 +36,7 @@ fi
 kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
 
 # ---------- 2. Godot headless 套件 ----------
-step "2/3 Godot headless 套件 (smoke / art / wall / p5)"
+step "2/3 Godot headless 套件 (smoke / art / wall / wrap / dsuite / p5)"
 cd "$ROOT/godot_project"
 timeout 60 "$GODOT" --headless --import >/tmp/ci_import.log 2>&1 || bad "godot import 警告(可忽略)"
 if timeout 60 "$GODOT" --headless --script res://tools/smoke_load_check.gd 2>&1 | grep -q "SMOKE_ALL_OK"; then
@@ -48,6 +53,16 @@ if timeout 60 "$GODOT" --headless --script res://tools/p2_wall_script_check.gd 2
   ok "p2_wall_script_check (五态机/红线)"
 else
   bad "p2_wall_script_check"; timeout 60 "$GODOT" --headless --script res://tools/p2_wall_script_check.gd 2>&1 | tail -15
+fi
+if timeout 60 "$GODOT" --headless --script res://tools/test_wrap_layout.gd 2>&1 | grep -q "WRAP_RESULT: PASS"; then
+  ok "test_wrap_layout (反转墙合并/搬迁布局性质)"
+else
+  bad "test_wrap_layout"; timeout 60 "$GODOT" --headless --script res://tools/test_wrap_layout.gd 2>&1 | tail -15
+fi
+if timeout 60 "$GODOT" --headless --script res://tools/t_data_layer_dsuite.gd 2>&1 | grep -q "0 失败"; then
+  ok "t_data_layer_dsuite (D 数据层 44 用例)"
+else
+  bad "t_data_layer_dsuite"; timeout 60 "$GODOT" --headless --script res://tools/t_data_layer_dsuite.gd 2>&1 | tail -15
 fi
 if timeout 60 "$GODOT" --headless --script res://tools/p5_save_load_test.gd 2>&1 | grep -q "SAVE_LOAD_E2E_OK"; then
   ok "p5_save_load_test (存读档端到端)"

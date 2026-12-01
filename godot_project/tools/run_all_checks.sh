@@ -3,6 +3,11 @@
 # 用法：bash godot_project/tools/run_all_checks.sh [--all]
 #   --all  完整档 = 核心 + 摸底确认可用的扩展套件
 # 退出码：全绿 0；任一套件 FAIL / TIMEOUT 为 1
+#
+# 分层约定：
+#   本脚本（快速自检档）：改完代码立刻跑，核心 4 套件，目标 < 30s
+#   scripts/run_ci.sh（全量档）：提交前 / CI 跑，覆盖全部 Godot + 后端
+#   新增核心套件时，两边都要登记
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 GODOT_PROJECT="$ROOT/godot_project"
