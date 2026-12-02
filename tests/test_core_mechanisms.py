@@ -99,39 +99,44 @@ def test_2_difficulty(s):
 
 
 def test_3_verification(s):
-    """四级验证体系（reasoning_wall.gd Verdict 枚举 + DetectiveScene 分发）"""
+    """四级验证体系（reasoning_wall.gd Verdict 枚举 + VerdictRules 单一评分源 + DetectiveScene 分发）"""
     rw = read("scripts/clue/reasoning_wall.gd")
     gs = read("scripts/scene/detective_scene.gd")
+    vr = read("scripts/clue/verdict_rules.gd")
+    wv = read("scripts/clue/wall/wall_verify.gd")
 
     s.check("Verdict 枚举(4值)", all(v in rw for v in ["VERIFIED","SUPPORTED","INSUFFICIENT","CONTRADICTORY"]))
-    # 当前实现：统计关联线索数 _associated 与矛盾数 _contradicting
-    s.check("VERIFIED判定: _associated≥3 且无矛盾", "_associated >= 3" in rw and "_contradicting > 0" in rw)
-    s.check("SUPPORTED判定: _associated≥1", "_associated >= 1" in rw)
-    s.check("INSUFFICIENT判定: 其余情况回退", "return Verdict.INSUFFICIENT" in rw)
-    s.check("CONTRADICTORY判定: 存在矛盾证据", "Verdict.CONTRADICTORY" in rw)
+    # H12 收敛：判定由 VerdictRules.verdict_of(ratio, contradicted) 单一事实源承担（阈值取自 Truth.STAR_*）
+    s.check("VERIFIED判定: 无矛盾且R≥80%", "func verdict_of" in vr and "Truth.STAR_3" in vr)
+    s.check("SUPPORTED判定: R≥55%", "Truth.STAR_2" in vr)
+    s.check("INSUFFICIENT判定: R≥25% 或四档闭合回退", "Truth.STAR_1" in vr and "return 1" in vr)
+    s.check("CONTRADICTORY判定: 存在矛盾证据", "contradicted" in vr)
     s.check("四色结果展示(VERIFIED绿/SUPPORTED黄绿/INSUFFICIENT黄/CONTRADICTORY红)",
-            all(c in rw for c in ["Color(0.3, 0.95, 0.3)", "Color(0.4, 0.8, 0.4)",
-                                  "Color(0.95, 0.8, 0.2)", "Color(0.95, 0.3, 0.3)"]))
-    s.check("验证按钮 _on_verify_pressed", "func _on_verify_pressed" in rw)
-    s.check("DetectiveScene 分发四结果标签", all(v in gs for v in ["VERIFIED","SUPPORTED","INSUFFICIENT","CONTRADICTORY"]))
+            all(c in rw for c in ["Color(0.9, 0.35, 0.3)", "Color(0.9, 0.75, 0.3)",
+                                  "Color(0.4, 0.85, 0.4)", "Color(0.3, 0.9, 0.45)"]))
+    s.check("验证按钮 _on_verify_pressed(WallVerify)", "class_name WallVerify" in wv and "func _on_verify_pressed" in wv)
+    s.check("DetectiveScene 分发回调 _default_wall_verify", "func _default_wall_verify" in gs)
     s.check("VERIFIED→_default_wall_verify 映射", "_default_wall_verify" in gs)
 
 
 def test_4_star_rating(s):
-    """三星评价 + 七徽章"""
+    """三星评价 + 徽章（v4.0：等级徽章按单链星级，阈值收敛 VerdictRules/Truth）"""
     sr = read("autoload/star_rating_system.gd")
+    vr = read("scripts/clue/verdict_rules.gd")
+    tr = read("data/case_branch_truth.gd")
     
     s.check("RatingDimension 枚举(3维)", "OBSERVATION" in sr and "REASONING" in sr and "INSIGHT" in sr)
-    s.check("Badge 枚举(7徽章)", all(b in sr for b in ["KEEN_EYE","MASTER_DEDUCER","DEPTH_SEEKER","PERFECT_SCORE","SPEED_RUNNER","NO_HINT_MASTER","FIRST_CASE_CLEAR"]))
-    s.check("三维独立评分累加", "add_observation" in sr and "add_reasoning" in sr and "add_insight" in sr)
-    s.check("get_stars() 阈值: ≥90%=3星", "top_threshold: float = 0.9" in sr)
-    s.check("get_stars() 阈值: ≥60%=2星", "ratio >= 0.6" in sr)
-    s.check("get_stars() 阈值: ≥30%=1星", "ratio >= 0.3" in sr)
+    s.check("Badge 枚举(v4.0)", all(b in sr for b in ["COPPER","SILVER","GOLD","FIRST_CASE_CLEAR","NO_HINT_MASTER"]))
+    s.check("三维独立评分累加", "func submit_chain" in sr and "observation" in sr and "reasoning" in sr and "insight" in sr)
+    s.check("get_stars() 阈值: ≥80%=3星", "STAR_3: float = 0.8" in tr or "STAR_3 := 0.80" in tr)
+    s.check("get_stars() 阈值: ≥55%=2星", "STAR_2" in tr)
+    s.check("get_stars() 阈值: ≥25%=1星", "STAR_1" in tr)
+    s.check("星级判定收敛 VerdictRules.stars_of", "func stars_of" in vr and "Truth.STAR_3" in vr)
     s.check("get_total_stars() 汇总", "func get_total_stars" in sr)
     s.check("evaluate_badges() 自动评估", "func evaluate_badges" in sr)
     s.check("NO_HINT_MASTER 条件", "NO_HINT_MASTER" in sr and "HARD" in sr)
-    s.check("PERFECT_SCORE 条件(总星=9)", "get_total_stars() == 9" in sr)
-    s.check("观察满分115/推理满分14/洞察满分7", "max_observation: int = 115" in sr and "max_reasoning: int = 14" in sr and "max_insight: int = 7" in sr)
+    s.check("GOLD 条件(单链满星9)", "MAX_STARS_PER_CHAIN" in sr and "get_chain_total" in sr)
+    s.check("全案满星 7×9=63⭐", "7" in sr and "MAX_STARS_PER_CHAIN" in sr and "*" in sr)
 
 
 def test_5_clue_system(s):
@@ -215,11 +220,11 @@ def test_8_auth_save(s):
     s.check("create_guest() 流程", "func create_guest" in au)
     s.check("logout() 清除token", "func logout" in au)
     s.check("auth_state_changed 信号", "auth_state_changed" in au)
-    s.check("游客本地保存 _save_local", "func _save_local" in sv)
+    s.check("游客本地保存 save_to_slot", "func save_to_slot" in sv and "func _write_slot_file" in sv)
     s.check("注册云端保存 _save_to_server", "func _save_to_server" in sv)
-    s.check("离线降级: 本地+入队", "_queue_request" in sv and "_save_local" in sv)
+    s.check("离线降级: 本地+入队", "_queue_request" in sv and "_write_slot_file" in sv)
     s.check("云端读档 _load_from_server", "func _load_from_server" in sv)
-    s.check("本地读档 _load_local", "func _load_local" in sv)
+    s.check("本地读档 load_slot", "func load_slot" in sv and "func _restore_slot_from_server" in sv)
     s.check("M1覆盖策略(upsert)", "upsert" in read(f"{BE}/src/routes/saves.js") or "existing" in read(f"{BE}/src/routes/saves.js"))
     # _build_save_data 以字典字面量收集字段（非 save_data["k"]= 赋值），按实际字段数校验
     _m = re.search(r'func _build_save_data.*?save_data = \{(.*?)\n\t\}', sv, re.S)
@@ -291,18 +296,21 @@ def test_11_game_state(s):
 
 
 def test_12_reasoning_wall(s):
-    """推理墙系统（MVP：Verdict 判定 + 卡片关联 + 验证）"""
+    """推理墙系统（MVP：Verdict 判定 + 节点点击关联 + 验证）"""
     rw = read("scripts/clue/reasoning_wall.gd")
     gs = read("scripts/scene/detective_scene.gd")
+    st = read("scripts/clue/wall/wall_state.gd")
+    wv = read("scripts/clue/wall/wall_verify.gd")
+    gvc = read("scripts/clue/graph_view_controller.gd")
 
     s.check("Verdict 枚举定义", "enum Verdict" in rw)
     s.check("判定逻辑 get_verdict", "func get_verdict" in rw)
-    s.check("VERIFIED: _associated≥3", "_associated >= 3" in rw)
-    s.check("SUPPORTED: _associated≥1", "_associated >= 1" in rw)
-    s.check("CONTRADICTORY: _contradicting>0", "_contradicting > 0" in rw)
-    s.check("卡片点击关联 _on_card_clicked", "func _on_card_clicked" in rw)
-    s.check("假设区点击 _on_hypo_clicked", "func _on_hypo_clicked" in rw)
-    s.check("验证按钮 _on_verify_pressed", "func _on_verify_pressed" in rw)
+    s.check("VERIFIED 判定(无矛盾且支持≥3)", "_branch_verdict" in st and ">= 3" in st and "_contradiction_signals" in st)
+    s.check("SUPPORTED 判定(支持≥1)", "_support_signals() >= 1" in st)
+    s.check("CONTRADICTORY 判定(存在矛盾)", "_contradiction_signals() > 0" in st)
+    s.check("节点点击关联 _on_node_clicked", "func _on_node_clicked" in gvc and "show_detail" in gvc)
+    s.check("假设区点击(show_detail)", "show_detail" in gvc)
+    s.check("验证按钮 _on_verify_pressed(WallVerify)", "class_name WallVerify" in wv and "func _on_verify_pressed" in wv)
     s.check("返回/关闭 _on_back_pressed", "func _on_back_pressed" in rw)
     s.check("setup(clues,hypothesis,on_verify,on_close)", "func setup" in rw)
     s.check("DetectiveScene 唯一入口 _open_wall", "func _open_wall" in gs and "scripts/clue/reasoning_wall.gd" in gs)

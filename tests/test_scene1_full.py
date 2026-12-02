@@ -174,7 +174,10 @@ def test_l1_static():
         assert_contains(rw, "INSUFFICIENT") and
         assert_contains(rw, "CONTRADICTORY")
     ))
-    suite.test("ReasoningWallUI 包含 _on_verify_pressed", lambda: assert_contains(rw, "func _on_verify_pressed"))
+    suite.test("ReasoningWallUI 挂载 WallVerify 验证握手", lambda: (
+        assert_contains(rw, "_verify_ctl._on_verify_pressed") and
+        assert_contains(read_gd("scripts/clue/wall/wall_verify.gd"), "func _on_verify_pressed")
+    ))
     
     # 难度选择检查
     ds = gd_files["difficulty_select.gd"]
@@ -292,13 +295,13 @@ def test_l3_signal_chain():
     suite.test("DialogueManager 定义 dialogue_advanced 信号", lambda: assert_contains(dm, "signal dialogue_advanced"))
     suite.test("GameScene 连接 dialogue_advanced", lambda: assert_contains(gs, "_dm.dialogue_advanced.connect"))
     
-    # 验证链路（reasoning_wall → DetectiveScene 分发）
+    # 验证链路（reasoning_wall → WallVerify 验证层 → DetectiveScene 分发）
     suite.test("推理墙 get_verdict 判定", lambda: assert_contains(rw, "func get_verdict"))
-    suite.test("推理墙 _on_verify_pressed 验证", lambda: assert_contains(rw, "func _on_verify_pressed"))
+    suite.test("WallVerify _on_verify_pressed 验证", lambda: assert_contains(read_gd("scripts/clue/wall/wall_verify.gd"), "func _on_verify_pressed"))
     suite.test("GameScene 默认验证回调 _default_wall_verify", lambda: assert_contains(gs, "func _default_wall_verify"))
-    suite.test("四结果标签分发(VERIFIED/SUPPORTED/INSUFFICIENT/CONTRADICTORY)",
-               lambda: assert_contains(gs, "VERIFIED") and assert_contains(gs, "SUPPORTED")
-                       and assert_contains(gs, "INSUFFICIENT") and assert_contains(gs, "CONTRADICTORY"))
+    suite.test("四档文案分发(VERDICT_NAMES/COLORS)",
+               lambda: assert_contains(read_gd("scripts/clue/wall/wall_verify.gd"), "VERDICT_NAMES")
+                       and assert_contains(read_gd("scripts/clue/wall/wall_verify.gd"), "VERDICT_COLORS"))
     
     # 热点→观察链路（ClueObserver）
     suite.test("热点点击 hotspot_clicked 连线", lambda: assert_contains(gs, "hotspot_clicked.connect"))

@@ -1,7 +1,8 @@
 extends SceneTree
 
-# P5-6 体验收尾 — 主菜单云端存档检查 + 设置面板实例化测试（--script 模式，同步）
-# - 主菜单 _has_cloud_save 解析 {error,data} 云端响应（纯解析，不触网）
+# P5-6 体验收尾 — 主菜单云端存档链路 + 设置面板实例化测试（--script 模式，同步）
+# - 主菜单云端存档链路（纯源码断言，不触网）：b0ba087 起云档判断重构为
+#   _resume_or_start/_show_start_panel 内 await SaveManager.sync_from_server() 拉回云端再分流
 # - 设置面板 SettingsPanel 可实例化并构建真实控件（绑定 SettingsManager 真实键）
 # 注：main_menu.gd / settings_panel.gd 在 --script 下用裸名引用 autoload 全局（GameManager/SettingsManager 等），
 #     直接 `MainMenu.new()` 会在依赖期编译时因全局不可见而失败；故改用运行时 load() 取类再 new()。
@@ -28,16 +29,20 @@ func check(cond: bool, msg: String) -> void:
 
 
 func run_test() -> void:
-	# ---- 主菜单云端存档解析（运行时 load 取类，避免早期依赖编译对 autoload 全局不可见）----
+	# ---- 主菜单云端存档链路（b0ba087 起 _has_cloud_save 解析函数已废弃）----
 	var MainMenuScript = load("res://scripts/ui/main_menu.gd")
 	if MainMenuScript == null:
 		failures.append("MainMenu 脚本加载失败")
 	else:
 		var mm = MainMenuScript.new()
-		check(mm._has_cloud_save({"error": false, "data": {"id": 1}}) == true, "云端有存档(data 非空)→true")
-		check(mm._has_cloud_save({"error": false, "data": {}}) == false, "云端空(data 空)→false")
-		check(mm._has_cloud_save({"error": true, "message": "网络不可用"}) == false, "离线错误响应→false")
-		check(mm._has_cloud_save({}) == false, "空响应(error 默认 true)→false")
+		# 云存档判断已重构为「先 await SaveManager.sync_from_server() 拉回云端，
+		# 再按本地存档分流」：游客/登录入口 _resume_or_start 与存档面板 _show_start_panel
+		# 各有一个同步调用点。断言转向验证这两处同步链路存在。
+		var menu_src = FileAccess.get_file_as_string("res://scripts/ui/main_menu.gd")
+		check("func _resume_or_start" in menu_src, "游客入口 _resume_or_start 存在（云端同步后分流）")
+		check("await SaveManager.sync_from_server()" in menu_src, "同步调用存在（启动找回云档 / 面板展示前同步）")
+		check("APIManager.has_identity()" in menu_src, "同步前提：已获取云身份（防无身份空同步）")
+		check("func _show_start_panel" in menu_src, "存档面板入口存在（登录/游客同权展示）")
 		mm.free()
 
 	# ---- 设置面板实例化（运行时 load + new，SettingsManager 全局此时可用）----
@@ -60,7 +65,7 @@ func run_test() -> void:
 			panel.queue_free()
 
 	if failures.is_empty():
-		print("P5_6_UI_OK — 主菜单云端存档解析 + 设置面板实例化全部通过（%d 断言）" % 6)
+		print("P5_6_UI_OK — 主菜单云端存档链路 + 设置面板实例化全部通过（%d 断言）" % 6)
 	else:
 		print("P5_6_UI_FAIL: " + str(failures))
 	quit()
