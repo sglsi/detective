@@ -135,7 +135,7 @@ const HOTSPOT_TABLES := {
 # 场景 -> 真实美术资源映射表（P5-3：TextureRect 替换占位 ColorRect，避免逐幕硬编码）
 const SCENE_ART := {
 	"sc_01_lab": "res://assets/scenes/sc_01_lab.jpg",
-	"sc_02_garden": "res://assets/scenes/sc_02_garden.jpg",
+	"sc_02_garden": "res://assets/scenes/sc_02_garden.png",
 	"sc_03_indoor": "res://assets/scenes/sc_03_indoor.jpg",
 	"sc_04_police": "res://assets/scenes/sc_04_police.jpg",
 	"sc_05_parlor": "res://assets/scenes/sc_05_parlor.jpg",

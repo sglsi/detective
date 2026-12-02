@@ -83,6 +83,8 @@ class SQLiteStorage extends StorageAdapter {
     SQLiteStorage._backupBeforeOpen(dbPath);
     // 4) 完整性校验：损坏即隔离并从备份恢复，绝不静默用坏库
     SQLiteStorage._ensureHealthy(dbPath);
+    // 5) 保证数据库文件所在目录存在（全新环境首次运行无 legacy 可迁移时，目录不会被任何步骤创建）
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     try {
       this.db.exec('PRAGMA journal_mode = WAL;');
