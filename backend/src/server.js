@@ -59,21 +59,40 @@ app.use((err, req, res, next) => {
 });
 
 // ===== 启动 =====
-app.listen(PORT, '0.0.0.0', () => {
-  console.log('='.repeat(50));
-  console.log('  维多利亚伦敦探案 — 后端 API 服务');
-  console.log('='.repeat(50));
-  console.log(`  地址: http://0.0.0.0:${PORT}`);
-  console.log(`  环境: ${process.env.NODE_ENV || 'development'}`);
-  console.log(`  Supabase: ${process.env.SUPABASE_URL || process.env.COZE_SUPABASE_URL ? '已配置' : '未配置'}`);
-  // 提前初始化存储层：既能在启动日志里看清实际落到托管库还是本地 SQLite，
-  // 也能让凭据缺失在启动阶段就暴露，而不是等到玩家第一次存档才 500。
+async function startServer() {
+  // 监听前先做数据库防丢失加固（失败不中断启动）：
+  // 1. 幂等建表 —— 托管库缺 profiles/case_progress 时按迁移 DDL 补齐，
+  //    否则注册"成功"但用户数据静默不落库（storage.js 不检查 insert error）。
+  // 2. 存储实例指纹 —— 沙箱重建换实例时醒目告警，避免"数据凭空消失"误判。
   try {
-    require('./db/storage').getStorage();
+    await require('./db/ensure_schema').ensureSchema();
   } catch (err) {
-    console.error('  [storage] 初始化失败:', err.message);
+    console.error('  [schema] WARN 校验失败（继续启动）:', err.message);
   }
-  console.log('='.repeat(50));
-});
+  try {
+    await require('./db/storage_guard').runStorageGuard();
+  } catch (err) {
+    console.error('  [storage-guard] WARN 校验失败（继续启动）:', err.message);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log('='.repeat(50));
+    console.log('  维多利亚伦敦探案 — 后端 API 服务');
+    console.log('='.repeat(50));
+    console.log(`  地址: http://0.0.0.0:${PORT}`);
+    console.log(`  环境: ${process.env.NODE_ENV || 'development'}`);
+    console.log(`  Supabase: ${process.env.SUPABASE_URL || process.env.COZE_SUPABASE_URL ? '已配置' : '未配置'}`);
+    // 提前初始化存储层：既能在启动日志里看清实际落到托管库还是本地 SQLite，
+    // 也能让凭据缺失在启动阶段就暴露，而不是等到玩家第一次存档才 500。
+    try {
+      require('./db/storage').getStorage();
+    } catch (err) {
+      console.error('  [storage] 初始化失败:', err.message);
+    }
+    console.log('='.repeat(50));
+  });
+}
+
+startServer();
 
 module.exports = app;

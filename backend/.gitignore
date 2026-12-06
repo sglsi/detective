@@ -3,10 +3,18 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 
+# 存储实例指纹（storage_guard.js 运行时生成，跨沙箱保留用于告警）
+data/storage.fingerprint
+data/storage.fingerprint.prev
+
 # 本地开发/CI 存储产物（STORAGE_MODE=local 时由 SQLiteStorage 自动生成）
 data/*.db
 data/*.db-wal
 data/*.db-shm
+
+# 存储实例指纹（storage_guard.js 运行时生成，跨沙箱保留用于告警）
+data/storage.fingerprint
+data/storage.fingerprint.prev
 
 # 环境配置（含可能的密钥/本地路径，绝不提交）
 .env

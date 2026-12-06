@@ -259,6 +259,24 @@ CREATE INDEX idx_game_saves_user_case ON game_saves (user_id, case_id, updated_a
 
 **验证手法**（playwright + chromium 可用）：`/tmp` 下的脚本开全新 browser context 打开 `http://127.0.0.1:8081/index.html`，读 IndexedDB（`indexedDB.databases()` → `/userfs/...`）确认 `guest_identity.json` 与 `saves/guest/slot_N.json` 是否落地；用 `page.on("request")` 抓 `x-guest-id` 头。已验证：两个全新 context 游客 id 一致、云端已有存档时全新 context 启动会自动回填本地槽位。
 
+## 数据库防丢失加固（2026-12-06）
+
+**背景**：托管库长期缺 `profiles`/`case_progress` 表（migrate.js 在 Supabase 模式只打印 SQL 不执行）；storage.js `registerUser` 对 profiles insert **不检查 error** → 注册"成功"但用户数据静默不落库，登录后查不到，表现为"数据丢了"。已新增两个启动期模块：
+
+**`backend/src/db/ensure_schema.js`（幂等建表）**：
+- `server.js` 监听前执行，每条独立 try/catch，**任何失败不中断启动**（打 ERROR 继续）。
+- 三张表 `profiles`/`game_saves`/`case_progress` 查 `information_schema.tables`，缺失则执行 `CREATE TABLE IF NOT EXISTS`（DDL 与 `migrations/001_initial_schema.sql` 表体一致）。日志 `[schema] exists|created <table>`。
+- **禁用清单**：无 DROP / TRUNCATE / ALTER / DELETE，只补建缺失表。
+- game_saves 用**当前运行时结构**（`payload jsonb` 整档、`user_id text`、`UNIQUE(user_id,slot)`），与 001 迁移文件的旧分列 DDL 不同——那是历史遗留，勿回改。
+
+**`backend/src/db/storage_guard.js`（存储实例指纹）**：
+- `server.js` 监听前执行。指纹 = `SHA256(SUPABASE_URL||COZE_SUPABASE_URL)` 前 16 位，写入 `backend/data/storage.fingerprint`（`{fingerprint, host, first_seen, last_seen}`），host 脱敏只保留前 24 字符。
+- 首次启动 `baseline created`；同实例 `OK fp=...`；**实例变化打印 `!!! STORAGE INSTANCE CHANGED old=... new=...`** 并把旧文件备份为 `.prev`（只告警不拒绝启动）。
+- 顺带只读打印 `[storage-guard] auth.users count=N`（失败不阻塞）。
+- **`backend/data/` 目录在沙箱重建后保留**（多轮重建后旧备份仍在）→ 文件方案够用，未写 health_check。
+- `backend/.gitignore` 已忽略 `data/storage.fingerprint*`（运行时产物不入库）。
+- 新增依赖 `pg`（`backend/package.json`），直连用平台注入的 `PGDATABASE_URL`（= 托管 Supabase 底层库，已验证与 exec_sql 同库：auth.users 4 账号一致）。supabase-js 是 REST 客户端不能执行 DDL，**必须走 pg 直连**。
+
 ## 通用 Skill
 
 ### Godot 游戏元素生成器
