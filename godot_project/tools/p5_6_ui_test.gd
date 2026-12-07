@@ -59,8 +59,8 @@ func run_test() -> void:
 			# _ready 在 add_child 时同步触发，无需等待帧
 			check(panel.get_child_count() >= 2, "设置面板实例化并构建控件（子节点≥2）")
 			var music_val = float(sm.get_setting("music_volume"))
-			check(abs(panel._music_slider.value - music_val) < 0.001,
-				"音乐滑块初值同步 SettingsManager(music_volume=%.2f)" % music_val)
+			check(abs(panel._music_slider.value / 100.0 - music_val) < 0.001,
+				"音乐滑块初值同步 SettingsManager(music_volume=%.2f，滑块量程 0-100)" % music_val)
 			panel.closed.connect(panel.queue_free)
 			panel.queue_free()
 

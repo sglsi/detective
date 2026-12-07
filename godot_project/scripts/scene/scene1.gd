@@ -1295,37 +1295,7 @@ func _show_inventory_panel() -> void:
 	if items.is_empty(): items.append({"name":"暂无物品","desc":"继续探案，收集线索和证物"})
 	_popup("物品栏", items)
 
-func _show_options_panel() -> void:
-	var p = Control.new(); p.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT); p.mouse_filter = Control.MOUSE_FILTER_STOP
-	add_child(p)
-	var dim = ColorRect.new(); dim.color = Color(0,0,0,0.7); dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	dim.mouse_filter = Control.MOUSE_FILTER_IGNORE; p.add_child(dim)
-	var f = Panel.new(); f.size = Vector2(600, 500); f.position = Vector2(660, 290)
-	f.add_theme_stylebox_override("panel", _sb(Color(0.13,0.10,0.07,0.97), Color(0.78,0.62,0.28), 3, 8))
-	p.add_child(f)
-	var t = Label.new(); t.text = "⚙  选项"; t.add_theme_font_size_override("font_size", 30)
-	t.add_theme_color_override("font_color", Color(0.92,0.82,0.45)); t.position = Vector2(30,20); t.size = Vector2(540,40)
-	f.add_child(t)
-	var sep = ColorRect.new(); sep.color = Color(0.55,0.42,0.20,0.5); sep.position = Vector2(30,68); sep.size = Vector2(540,1)
-	f.add_child(sep)
-	var info = Label.new()
-	info.text = "难度模式: "+["简单 (自动高亮)","普通 (标准提示)","困难 (无提示)"][_difficulty]+"\n\n操作: 点击 Enter/Space 推进对话\n场景: 贝克街221B 实验室\n案件: 血字的研究\n\n    ✦  音效与音乐  — 即将开放\n    ✦  画面质量     — 自适应\n    ✦  语言        — 简体中文"
-	info.add_theme_font_size_override("font_size", 17); info.add_theme_color_override("font_color", Color(0.85,0.78,0.62))
-	info.position = Vector2(30, 90); info.size = Vector2(540, 320)
-	f.add_child(info)
-	var diff_names = ["简单", "普通", "困难"]
-	for i in 3:
-		var db = Button.new(); db.text = diff_names[i]
-		db.position = Vector2(30 + i*190, 340); db.size = Vector2(175, 45)
-		db.add_theme_font_size_override("font_size", 20)
-		db.add_theme_stylebox_override("normal", _sb(Color(0.20,0.15,0.10,0.95), Color(0.60,0.48,0.25) if i!=_difficulty else Color(0.90,0.65,0.25), 2, 4))
-		db.pressed.connect(func(idx=i): _difficulty = idx; _create_notification("难度已切换为: "+diff_names[idx]); p.queue_free())
-		f.add_child(db)
-	var cb = Button.new(); cb.text = "关闭"; cb.position = Vector2(170, 420); cb.size = Vector2(260, 45)
-	cb.add_theme_font_size_override("font_size", 20)
-	cb.add_theme_stylebox_override("normal", _sb(Color(0.20,0.15,0.10,0.95), Color(0.60,0.48,0.25), 2, 4))
-	cb.pressed.connect(func(): p.queue_free())
-	f.add_child(cb)
+# 场景一不再覆盖 _show_settings_panel：统一走基类真实设置面板（声音/默认难度/退出）。
 
 
 # ============== 长期 L1 · 真相节点即时评论 ==============

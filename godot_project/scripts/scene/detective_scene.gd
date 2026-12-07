@@ -238,7 +238,7 @@ func _on_nav(nav_id: String) -> void:
 		"map": _show_map_panel()
 		"casebook": _show_casebook_panel()
 		"evidence": _open_evidence()
-		"options": _show_options_panel()
+		"settings": _show_settings_panel()
 
 func _show_map_panel() -> void:
 	var items: Array = []
@@ -482,30 +482,15 @@ func _show_inventory_panel() -> void:
 		items.append({"name": t, "desc": ""})
 	_popup("物品栏", items)
 
-func _show_options_panel() -> void:
-	# 单例 + 开关：选项面板已开 -> 关闭（toggle）；否则开新的，杜绝多重叠加
-	if _modal_panel and is_instance_valid(_modal_panel):
-		if _modal_title == "⚙ 选项":
-			_close_modal(); return
-		_modal_panel.queue_free(); _modal_panel = null
-	var p = Control.new(); p.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT); p.mouse_filter = Control.MOUSE_FILTER_STOP
-	add_child(p)
-	var dim = ColorRect.new(); dim.color = Color(0, 0, 0, 0.7); dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	dim.mouse_filter = Control.MOUSE_FILTER_IGNORE; p.add_child(dim)
-	var f = Panel.new(); f.size = Vector2(520, 470); f.position = Vector2(700, 300)
-	f.add_theme_stylebox_override("panel", _sb(Color(0.13, 0.10, 0.07, 0.97), Color(0.78, 0.62, 0.28), 3, 8))
-	var t = Label.new(); t.text = "⚙ 选项"; t.position = Vector2(20, 15); t.add_theme_font_size_override("font_size", 26)
-	t.add_theme_color_override("font_color", Color(0.85, 0.75, 0.45)); f.add_child(t)
-	var lines := options_lines()
-	var y = 65
-	for ln in lines:
-		var l = Label.new(); l.text = "· " + ln; l.position = Vector2(20, y); l.size = Vector2(480, 28)
-		l.add_theme_font_size_override("font_size", 16); l.add_theme_color_override("font_color", Color(0.75, 0.7, 0.6))
-		f.add_child(l); y += 35
-	var cl = Button.new(); cl.text = "关闭"; cl.position = Vector2(190, 415); cl.size = Vector2(140, 38)
-	cl.add_theme_color_override("font_color", Color(0.85, 0.75, 0.45)); cl.add_theme_font_size_override("font_size", 18)
-	cl.pressed.connect(_close_modal); f.add_child(cl); p.add_child(f)
-	_register_modal(p, "⚙ 选项")
+func _show_settings_panel() -> void:
+	# 防多重叠加：先清掉已开的设置面板（同一帧连点 nav 只会留一个）
+	for n in get_tree().get_nodes_in_group("settings_modal"):
+		n.queue_free()
+	var sp: Control = (load("res://scripts/ui/settings_panel.gd") as GDScript).new()
+	sp.show_menu_return = true
+	sp.extra_lines = settings_lines()
+	add_child(sp)
+	sp.closed.connect(sp.queue_free)
 
 ## 证据库来源列表：默认本场景单一 source；多组场景（如场景一 watson/messenger）覆盖。
 func _clue_sources() -> Array:
@@ -1221,7 +1206,7 @@ func _restore_clues_from_ids(saved_ids: Array) -> void:
 
 ## 剧情推进闸门（#124 根因修复）：以下情形一律不推进剧情——
 ##   1. 推理墙开着（点墙上的卡片/按钮不能把剧情偷跑到下一场景）
-##   2. 任一弹窗/面板开着（知识检索、案件簿、地图、选项等）
+##   2. 任一弹窗/面板开着（知识检索、案件簿、地图、设置等）
 ##   3. 工具交互覆盖层激活（放大镜/卷尺/试剂弹窗）
 ##   4. 观察模式激活（点击热点是在收集线索，不是在推剧情）
 ##   5. 鼠标悬停在任意按钮等交互控件上（点按钮就只是点按钮）
@@ -1545,4 +1530,4 @@ func map_locations() -> Array: return []
 func casebook_steps() -> Array: return []
 func casebook_done_flags() -> Array: return []
 func inventory_items() -> Array: return []
-func options_lines() -> Array: return []
+func settings_lines() -> Array: return []

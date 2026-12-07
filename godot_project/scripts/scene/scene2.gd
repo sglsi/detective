@@ -336,7 +336,7 @@ func casebook_done_flags() -> Array:
 func inventory_items() -> Array:
 	return ["🔍 放大镜（初始）", "📏 卷尺（场景二解锁）", "🧪 化学试剂盒"]
 
-func options_lines() -> Array:
+func settings_lines() -> Array:
 	return [
 		"难度：" + ["简单", "普通", "困难"][_difficulty] + " — 选定场景后不可更改",
 		"操作：点击观察→放大查看→记录线索→推理墙→评价",

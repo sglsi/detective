@@ -50,7 +50,7 @@ func _initialize() -> void:
 		"_open_wall", "_do_save", "_do_load", "_restore_saved_state",
 		"_on_clue_recorded", "_on_nav", "_on_action", "_popup", "_sb",
 		"_on_hotspot_seen", "_show_map_panel", "_show_casebook_panel",
-		"_show_inventory_panel", "_show_options_panel", "_show_journal",
+		"_show_inventory_panel", "_show_settings_panel", "_show_journal",
 		"_toggle_observe", "_npc_talk", "_use_magnifier", "_open_evidence",
 		"_start_dialogue", "_on_line", "_make_nodes", "_make_dialogue_resource",
 	]

@@ -511,7 +511,7 @@ func _build_top_bar() -> void:
 		{"id":"map", "en":"MAP", "zh":"地图", "icon":"res://assets/ui/icons/map.png"},
 		{"id":"casebook", "en":"CASEBOOK", "zh":"案件簿", "icon":"res://assets/ui/icons/casebook.png"},
 		{"id":"evidence", "en":"EVIDENCE", "zh":"证物", "icon":"res://assets/ui/icons/evidence_box.png"},
-		{"id":"options", "en":"OPTIONS", "zh":"选项", "icon":"res://assets/ui/icons/gear.png"},
+		{"id":"settings", "en":"SETTINGS", "zh":"设置", "icon":"res://assets/ui/icons/gear.png"},
 	]
 	var nav_y := 4
 	var nav_h := TOP_H - 8

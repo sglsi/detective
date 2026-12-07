@@ -2,7 +2,7 @@ extends Control
 
 ## 主菜单 -- 注册/登录 + 存档（仅注册用户）
 
-enum MenuState { TITLE, OPTIONS, LOGIN, REGISTER }
+enum MenuState { TITLE, SETTINGS, LOGIN, REGISTER }
 var _state := MenuState.TITLE
 var _auth_panel: Control
 var _message_lbl: Label
@@ -93,10 +93,10 @@ func _ready() -> void:
 	bs.pressed.connect(func(): _on_start_pressed())
 	_root.add_child(bs)
 
-	# 选项
-	var bo = mkbtn("选    项", Vector2(720, 720), Vector2(220, 60), false)
+	# 设置
+	var bo = mkbtn("设    置", Vector2(720, 720), Vector2(220, 60), false)
 	BtnIconCenter.apply_center(bo, "res://assets/ui/icons/gear.png", 30, 8)
-	bo.pressed.connect(func(): _show_options())
+	bo.pressed.connect(func(): _show_settings())
 	_root.add_child(bo)
 
 	# 退出
@@ -486,68 +486,9 @@ func _show_auth(is_reg: bool) -> void:
 	cx.pressed.connect(func(): _auth_panel.queue_free() if _auth_panel else null)
 	p.add_child(cx)
 
-# -- 选项面板 --
+# -- 设置面板 --
 
-func _show_options() -> void:
-	var p = Control.new()
-	p.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	p.mouse_filter = Control.MOUSE_FILTER_STOP
-	add_child(p)
-
-	var dim = ColorRect.new()
-	dim.color = Color(0, 0, 0, 0.7)
-	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	dim.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	p.add_child(dim)
-
-	var f = Panel.new()
-	f.size = Vector2(640, 480)
-	f.position = Vector2(1920/2 - 320, 1080/2 - 240)
-	var sb = StyleBoxFlat.new()
-	sb.bg_color = Color(0.13, 0.10, 0.07, 0.97)
-	sb.border_color = Color(0.78, 0.62, 0.28)
-	sb.border_width_left = 3; sb.border_width_right = 3
-	sb.border_width_top = 3; sb.border_width_bottom = 3
-	sb.set_corner_radius_all(8)
-	f.add_theme_stylebox_override("panel", sb)
-	p.add_child(f)
-
-	var t = Label.new()
-	t.text = "选    项"
-	t.add_theme_font_size_override("font_size", 32)
-	t.add_theme_color_override("font_color", Color(0.92, 0.82, 0.45))
-	t.position = Vector2(40, 25); t.size = Vector2(560, 50)
-	f.add_child(t)
-
-	var sep = ColorRect.new()
-	sep.color = Color(0.55, 0.42, 0.20, 0.5)
-	sep.position = Vector2(40, 90); sep.size = Vector2(560, 2)
-	f.add_child(sep)
-
-	var ph = Label.new()
-	ph.text = "    难度选择      普通 / 困难 / 简单\n\n    画面质量      自适应\n\n    语言          简体中文\n\n    操作说明      点击 / Enter 推进对话"
-	ph.add_theme_font_size_override("font_size", 18)
-	ph.add_theme_color_override("font_color", Color(0.85, 0.78, 0.62))
-	ph.position = Vector2(40, 110); ph.size = Vector2(560, 170)
-	f.add_child(ph)
-
-	# 音效与音乐：打开真实设置面板（音乐音量 / 音效音量 / 全屏），绑定 SettingsManager
-	var bsnd = mkbtn("音 效 与 音 乐 设 置", Vector2(120, 290), Vector2(400, 46), false, true)
-	bsnd.pressed.connect(func():
-		var sp_script = preload("res://scripts/ui/settings_panel.gd")
-		var sp = sp_script.new()
-		add_child(sp)
-	)
-	f.add_child(bsnd)
-
-	# 诊断入口：强制重播主菜单 BGM，用于确认音频链路（资源 / 总线 / 上下文）是否通畅
-	var btest = mkbtn("测 试 播 放 背 景 音 乐", Vector2(120, 345), Vector2(400, 46), false, true)
-	btest.pressed.connect(func():
-		AudioManager.play_scene_bgm("menu")
-	)
-	f.add_child(btest)
-
-	var bc = mkbtn("返    回", Vector2(180, 400), Vector2(280, 50), true)
-	BtnIconCenter.apply_center(bc, "res://assets/ui/icons/back_arrow.png", 26, 8)
-	bc.pressed.connect(func(): p.queue_free())
-	f.add_child(bc)
+func _show_settings() -> void:
+	var sp: Control = (load("res://scripts/ui/settings_panel.gd") as GDScript).new()
+	add_child(sp)
+	sp.closed.connect(sp.queue_free)

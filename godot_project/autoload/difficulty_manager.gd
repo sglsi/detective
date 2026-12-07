@@ -83,8 +83,12 @@ var auto_reveal_clues: bool = false
 
 
 func _ready() -> void:
-	# 自举：把声明默认难度（NORMAL）的完整配置落地，消除"声明一套、运行一套"的混合态
-	set_difficulty(current_difficulty)
+	# 自举：优先应用设置面板的「默认难度」（SettingsManager 在其前 ready），
+	# 未设时回落声明默认 NORMAL。读档路径由存档 difficulty 字段另行覆盖，不在此处理。
+	var preset := Difficulty.NORMAL
+	if SettingsManager and SettingsManager.get_setting("default_difficulty") != null:
+		preset = clampi(int(SettingsManager.get_setting("default_difficulty")), 0, int(Difficulty.HARD))
+	set_difficulty(preset)
 
 
 func set_difficulty(difficulty: Difficulty) -> void:

@@ -30,7 +30,12 @@ func _ready() -> void:
 	hard_btn.mouse_entered.connect(_show_desc.bind(DifficultyManager.Difficulty.HARD))
 
 	_play_enter_animation()
-	_show_desc(DifficultyManager.Difficulty.NORMAL)
+	# 预置设置面板里的「默认难度」（影响新开局初始值），玩家仍可点选覆盖
+	var preset := DifficultyManager.Difficulty.NORMAL
+	if SettingsManager and SettingsManager.get_setting("default_difficulty") != null:
+		preset = clampi(int(SettingsManager.get_setting("default_difficulty")), 0, int(DifficultyManager.Difficulty.HARD))
+	DifficultyManager.set_difficulty(preset)
+	_show_desc(preset)
 
 
 func _show_desc(difficulty: int) -> void:
