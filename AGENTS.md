@@ -277,6 +277,19 @@ CREATE INDEX idx_game_saves_user_case ON game_saves (user_id, case_id, updated_a
 - `backend/.gitignore` 已忽略 `data/storage.fingerprint*`（运行时产物不入库）。
 - 新增依赖 `pg`（`backend/package.json`），直连用平台注入的 `PGDATABASE_URL`（= 托管 Supabase 底层库，已验证与 exec_sql 同库：auth.users 4 账号一致）。supabase-js 是 REST 客户端不能执行 DDL，**必须走 pg 直连**。
 
+## SQLite 老账号迁移（2026-12-06）
+
+**背景**：10-26 切托管 Supabase 时无迁移路径，老账号（`222222@163.com`，8-23 注册）只存在于 `backend/data/local_dev.db.bak`，永远登不上。本次用一次性脚本 `backend/scripts/migrate_legacy_users.js` 迁入该真实用户（幂等，只迁白名单 `REAL_USERS` 的真实号，test 号跳过）。
+
+**密码哈希兼容性判定（前置结论）**：SQLite `hashPassword` = `crypto.scryptSync(password, salt16hex, 64)` → `salt(32hex):derived(128hex)` 161 字符；Supabase `auth.users.encrypted_password` 是 bcrypt `$2a$` 60 字符 → **scrypt ≠ bcrypt 不可直接复用哈希，Admin API 的 password_hash 参数也用不上** → 只能建账号 + 随机临时密码并标记「需重置密码」，原密码不可恢复。
+
+**关键设计点**：
+- 备份先行：迁移前全量导出 `auth.users`+`public.profiles`+行数到 `backend/data/backups/migration_YYYYMMDD_HHMMSS.json`。
+- 建号走 `supabase.auth.admin.createUser({email, password: 随机, email_confirm: true, user_metadata: {username, migrated_from_sqlite: true}})`；email 已存在于 auth.users → 跳过（幂等，二次运行验证零新增）。
+- 补 `public.profiles` 用 `onConflict:'id'` upsert（id = auth.users.id，username/email 从 SQLite 取）。
+- 临时密码写 `backend/data/backups/migration_passwords_tmp.json`（0600，gitignore 不入库）。**该账号当前无法登录，需口令重置/客户端改密流程**：玩家本人无法提供 scrypt 原密码 → 若用户要求原密码可用，只能人工设置新密码后告知用户。
+- 迁移后行数：auth.users 4→5、profiles 0→1（222222）、game_saves 保持 1；原 4 账号（2 个 test_ + 333333 + 111111）字段确认未动。
+
 ## 通用 Skill
 
 ### Godot 游戏元素生成器
