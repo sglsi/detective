@@ -61,9 +61,19 @@ const DDL = {
     CREATE INDEX IF NOT EXISTS idx_progress_user_case
       ON public.case_progress(user_id, case_id);
   `,
+  // SQLite 时代老账号的 scrypt 哈希（login 懒迁移用）：只存哈希不存明文，
+  // 见 AGENTS.md「老账号原密码懒迁移」。表里最多几十行，长期只减不增。
+  legacy_password_hashes: `
+    CREATE TABLE IF NOT EXISTS public.legacy_password_hashes (
+      email text PRIMARY KEY,
+      salt_hex text NOT NULL,
+      derived_hex text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `,
 };
 
-const REQUIRED = ['profiles', 'game_saves', 'case_progress'];
+const REQUIRED = ['profiles', 'game_saves', 'case_progress', 'legacy_password_hashes'];
 
 function dbUrl() {
   return process.env.PGDATABASE_URL || process.env.DATABASE_URL || process.env.SUPABASE_DB_URL || '';

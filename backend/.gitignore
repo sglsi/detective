@@ -2,6 +2,8 @@
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/*.bak-wal
+data/*.bak-shm
 
 # 存储实例指纹（storage_guard.js 运行时生成，跨沙箱保留用于告警）
 data/storage.fingerprint

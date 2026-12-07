@@ -541,14 +541,71 @@ class SupabaseStorage extends StorageAdapter {
 
   async loginUser({ email, password }) {
     const supabase = this.getSupabase();
+    // 先走 bcrypt 正常校验（Supabase auth.signInWithPassword）
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) throw { status: 401, message: '邮箱或密码错误' };
+    if (error) {
+      // bcrypt 失败 → 懒迁移回退：若该邮箱存在 legacy scrypt 哈希，校验通过则
+      // 立即升级为 bcrypt 并返回与正常登录一致的响应（见 AGENTS.md「老账号原密码懒迁移」）
+      const legacy = await this._tryLegacyLogin(supabase, { email, password });
+      if (!legacy) throw { status: 401, message: '邮箱或密码错误' };
+      return legacy;
+    }
     const { data: profile } = await supabase
       .from('profiles').select('username, is_guest').eq('id', data.user.id).single();
     return {
       token: data.session.access_token,
       refresh_token: data.session.refresh_token,
       user: { id: data.user.id, username: profile?.username || email.split('@')[0], email: data.user.email },
+    };
+  }
+
+  // legacy scrypt 回退：校验通过 → 升级 bcrypt + 删 legacy 行 → 返回正常登录响应；
+  // 校验失败 / 无 legacy 记录 / 缺 profiles → null（调用方按普通 401 处理）。
+  // 升级失败（admin API 不可用等）→ 降级仍允许登录（本地 JWT），legacy 行保留，打 WARN。
+  async _tryLegacyLogin(supabase, { email, password }) {
+    const { data: legacy } = await supabase
+      .from('legacy_password_hashes')
+      .select('salt_hex, derived_hex')
+      .eq('email', email)
+      .maybeSingle();
+    if (!legacy || !/^[0-9a-f]{32}$/.test(legacy.salt_hex) || !/^[0-9a-f]{128}$/.test(legacy.derived_hex)) {
+      return null;
+    }
+    // 必须复刻 SQLite hashPassword 的字符串 salt 写法（hex 字符串按 UTF-8 参与 scrypt），
+    // 若误用 Buffer.from(hex)（少一半字节）算出的 derived 与存量哈希对不上。
+    const derived = crypto.scryptSync(password, legacy.salt_hex, 64);
+    if (derived.length !== 64) return null;
+    if (!crypto.timingSafeEqual(derived, Buffer.from(legacy.derived_hex, 'hex'))) return null;
+
+    const { data: prof } = await supabase
+      .from('profiles').select('id, username').eq('email', email).maybeSingle();
+    if (!prof) return null;
+
+    try {
+      const { error: upErr } = await supabase.auth.admin.updateUserById(prof.id, { password });
+      if (upErr) throw new Error(upErr.message);
+      await supabase.from('legacy_password_hashes').delete().eq('email', email);
+      console.log(`[legacy-auth] upgraded ${email}`);
+      // 升级成功：重走一次 bcrypt 登录，响应与正常登录逐字段一致
+      const { data: d2, error: e2 } = await supabase.auth.signInWithPassword({ email, password });
+      if (!e2) {
+        return {
+          token: d2.session.access_token,
+          refresh_token: d2.session.refresh_token,
+          user: { id: d2.user.id, username: prof.username || email.split('@')[0], email: d2.user.email },
+        };
+      }
+      console.error(`[legacy-auth] upgraded but re-login failed ${email}`);
+      return null;
+    } catch (e) {
+      console.warn(`[legacy-auth] upgrade failed ${email}: ${e.message}`);
+    }
+    // 降级：升级失败仍放行登录（凭证已验真），legacy 行保留待下次重试
+    const token = signJwt({ sub: prof.id, email });
+    return {
+      token,
+      refresh_token: token,
+      user: { id: prof.id, username: prof.username || email.split('@')[0], email },
     };
   }
 

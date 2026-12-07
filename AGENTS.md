@@ -290,6 +290,21 @@ CREATE INDEX idx_game_saves_user_case ON game_saves (user_id, case_id, updated_a
 - 临时密码写 `backend/data/backups/migration_passwords_tmp.json`（0600，gitignore 不入库）。**该账号当前无法登录，需口令重置/客户端改密流程**：玩家本人无法提供 scrypt 原密码 → 若用户要求原密码可用，只能人工设置新密码后告知用户。
 - 迁移后行数：auth.users 4→5、profiles 0→1（222222）、game_saves 保持 1；原 4 账号（2 个 test_ + 333333 + 111111）字段确认未动。
 
+## 老账号原密码懒迁移（2026-12-07）
+
+**背景**：迁移脚本给老号设的是随机临时密码，用户原密码不可用。本方案让原密码在第一次登录时自愈升级：login 先用 bcrypt 校验，失败则回退 scrypt（legacy 表），通过就把密码升级为 bcrypt 并删除 legacy 记录。
+
+**表 `public.legacy_password_hashes`**（已加入 `ensure_schema.js` 的 REQUIRED 清单，沙箱重建自动存在）：
+- `email text PK` + `salt_hex` + `derived_hex`（SQLite `salt(32hex):derived(128hex)` 拆分）+ `created_at`。只存哈希不存明文。
+- 已导入 222222@163.com 的 salt/derived（从 `data/local_dev.db.bak` 拆分），未来新增老号用 `INSERT ... ON CONFLICT (email) DO NOTHING`。
+
+**login 改造（`storage.js` SupabaseStorage）**：
+- `loginUser`：`signInWithPassword` 失败 → `_tryLegacyLogin` → 成功返回与正常登录逐字段一致的响应；失败/null → 原 401「邮箱或密码错误」。
+- `_tryLegacyLogin`：查 legacy 表 → **scrypt 重算必须用字符串 salt（hex 字符串 UTF-8 参与），与 SQLite `hashPassword` 完全一致；误用 `Buffer.from(hex)` 少一半字节对不上** → `updateUserById(id,{password})` 升级 → 删 legacy 行 → 重走 `signInWithPassword` 拿标准 session；升级失败降级仍放行（本地 JWT），legacy 行保留、打 WARN。
+- 日志只允许 `[legacy-auth] upgraded <email>`，禁止明文密码/哈希。
+
+**验证结论（2026-12-07，临时账号 legacy_test@example.com 实测后清理）**：首次登录走 scrypt 回退成功、legacy 行删除、encrypted_password 变 `$2a$`；二次登录走 bcrypt 仍成功；错误密码 401 文案一致。**222222 账号当前仍是随机临时密码状态**（last_sign_in=null、meta 未动），等真实用户首次用原密码登录时才触发升级。
+
 ## 通用 Skill
 
 ### Godot 游戏元素生成器
