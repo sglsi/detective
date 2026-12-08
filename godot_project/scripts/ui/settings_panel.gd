@@ -2,10 +2,12 @@ extends Control
 class_name SettingsPanel
 
 ## SettingsPanel - 设置面板（维多利亚风格，纯代码构建，无 tscn 依赖）
-## 三组：声音（BGM/SFX/主静音）｜默认难度（简单/普通/困难）｜退出（返回主菜单/退出登录/退出到桌面，Web 隐藏）
+## 三组：声音（BGM/SFX/主静音）｜默认难度（简单/普通/困难）｜退出（退出当前游戏/退出登录）
 ## 另保留原有 常规（全屏）开关。绑定 SettingsManager 真实键，改动即时持久化并应用。
 ## 关闭时发 closed 信号，由调用方 queue_free。
-## show_menu_return=true：游戏内打开（提供「返回主菜单」）；主菜单打开时不显示该按钮。
+## show_menu_return=true：游戏内打开（提供「退出当前游戏」：已登录/游客身份先存档再退，无身份弹确认）；
+## 主菜单打开时不显示该按钮。此处「退出」= 结束当前局返回主菜单，不是退出到桌面（浏览器禁止关页，桌面端也不提供退出应用）。
+## 退出登录：清除账号身份并返回登录界面，与「退出当前游戏」语义区分。
 ## extra_lines：调用方注入的只读场景信息行（游戏内 "设置" 面板原有内容），非空时渲染为「场景信息」。
 
 signal closed
@@ -23,10 +25,11 @@ var _sfx_pct: Label
 var _master_mute: CheckButton
 var _diff_btns: Array[Button] = []
 var _full_toggle: CheckButton
-var _menu_btn: Button
+var _exit_game_btn: Button
 var _logout_btn: Button
-var _quit_btn: Button
 var _close_btn: Button
+var _exit_confirm: ConfirmationDialog
+var _exiting := false
 
 const _GOLD := Color(0.92, 0.82, 0.45)
 const _GOLD_DIM := Color(0.78, 0.62, 0.28)
@@ -130,16 +133,15 @@ func _build_ui() -> void:
 
 	# ── 退出组 ──
 	_content.add_child(_header("退　出"))
+	# 「退出当前游戏」= 结束本局返回主菜单（游戏内才有当前局）。
+	# 有可保存身份（真实账号或稳定游客身份）→ 先自动存档再退；无身份 → 弹确认提示进度将丢失。
 	if show_menu_return:
-		_menu_btn = _mk_btn("返回主菜单", _on_menu_return)
-		_content.add_child(_menu_btn)
+		_exit_game_btn = _mk_btn("退出当前游戏（结束本局，返回主菜单）", _on_exit_game)
+		_content.add_child(_exit_game_btn)
+	# 「退出登录」与「退出当前游戏」语义严格区分：只清账号身份与本地会话，不结束本局叙事。
 	if AuthManager and AuthManager.is_authenticated():
-		_logout_btn = _mk_btn("退出登录（清空本地身份与当前进度）", _on_logout)
+		_logout_btn = _mk_btn("退出登录（清除账号身份，返回登录界面）", _on_logout)
 		_content.add_child(_logout_btn)
-	if not OS.has_feature("web"):
-		# 桌面端提供「退出到桌面」；Web 端浏览器禁止直接退出应用进程，隐藏该项
-		_quit_btn = _mk_btn("退出到桌面", _on_quit)
-		_content.add_child(_quit_btn)
 
 	# ── 场景信息（游戏内注入，只读展示）──
 	if not extra_lines.is_empty():
@@ -258,10 +260,58 @@ func _on_full_toggled(on: bool) -> void:
 	SettingsManager.set_setting("fullscreen", on)
 
 
-func _on_menu_return() -> void:
+## 「退出当前游戏」：结束本局返回主菜单。有可保存身份先存档（游客也有云端镜像），无身份弹确认。
+func _on_exit_game() -> void:
+	if _exiting:
+		return
+	if _can_autosave():
+		await _exit_with_save()
+		return
+	_confirm_exit_lose_progress()
+
+
+func _can_autosave() -> bool:
+	if AuthManager and AuthManager.is_authenticated():
+		return true
+	if AuthManager and AuthManager.is_guest() and APIManager and APIManager.has_identity():
+		return true
+	return false
+
+
+func _exit_with_save() -> void:
+	_exiting = true
+	if SaveManager:
+		var r: Dictionary = await SaveManager.save_game()
+		if r.get("error", false):
+			push_warning("[settings] 退出前存档失败: " + str(r.get("message", "unknown")))
 	closed.emit()
 	queue_free()
-	SceneLoader.transition_to("res://scenes/main_menu.tscn")
+	if SceneLoader:
+		SceneLoader.transition_to("res://scenes/main_menu.tscn")
+
+
+## 无身份可存：弹确认，明确提示「退出将丢失本局进度」，确认后才退。
+func _confirm_exit_lose_progress() -> void:
+	if _exit_confirm:
+		return
+	_exit_confirm = ConfirmationDialog.new()
+	_exit_confirm.title = "退出当前游戏"
+	_exit_confirm.dialog_text = "当前为未登录身份，退出后将丢失本局进度。是否继续？"
+	_exit_confirm.ok_button_text = "继续退出"
+	_exit_confirm.cancel_button_text = "取消"
+	_exit_confirm.confirmed.connect(_do_exit)
+	_exit_confirm.canceled.connect(func():
+		_exit_confirm.queue_free()
+		_exit_confirm = null)
+	add_child(_exit_confirm)
+	_exit_confirm.popup_centered()
+
+
+func _do_exit() -> void:
+	closed.emit()
+	queue_free()
+	if SceneLoader:
+		SceneLoader.transition_to("res://scenes/main_menu.tscn")
 
 
 func _on_logout() -> void:
@@ -272,10 +322,6 @@ func _on_logout() -> void:
 	if show_menu_return and SceneLoader:
 		# 游戏内退出登录：清完本地身份回主菜单重新选择身份
 		SceneLoader.transition_to("res://scenes/main_menu.tscn")
-
-
-func _on_quit() -> void:
-	get_tree().quit()
 
 
 func _on_close() -> void:

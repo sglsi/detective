@@ -94,8 +94,8 @@ func _run() -> void:
 		var sp2 = (load("res://scripts/ui/settings_panel.gd") as GDScript).new()
 		root.add_child(sp2)
 		check(sp2._close_btn != null, "关闭按钮存在")
-		check(sp2._quit_btn != null and not OS.has_feature("web"), "桌面端显示「退出到桌面」")
-		check(sp2._menu_btn == null, "主菜单打开不显示「返回主菜单」")
+		check(sp2.get("_quit_btn") == null, "不提供「退出到桌面」（浏览器禁止关页，桌面端也不退出应用）")
+		check(sp2._exit_game_btn == null, "主菜单打开不显示「退出当前游戏」（无当前局）")
 		var auth = root.get_node_or_null("/root/AuthManager")
 		var logged: bool = false
 		if auth and auth.has_method("is_authenticated"):
@@ -107,10 +107,32 @@ func _run() -> void:
 		var sp3 = (load("res://scripts/ui/settings_panel.gd") as GDScript).new()
 		sp3.show_menu_return = true
 		root.add_child(sp3)
-		check(sp3._menu_btn != null, "游戏内打开显示「返回主菜单」")
-		sp3.queue_free()
+		check(sp3._exit_game_btn != null, "游戏内打开显示「退出当前游戏」")
+		check(sp3._exit_game_btn.text.contains("退出当前游戏") and sp3._exit_game_btn.text.contains("返回主菜单"), "「退出当前游戏」文案与登出语义区分（结束本局/返回主菜单）")
 
-		# 8) 退出动作可用性：logout 调用不抛错、状态回落 GUEST；SceneLoader 依赖就绪
+		# 8) 无身份确认弹窗：直接触发确认路径，验证弹窗与取消行为（不触发 SceneLoader）
+		sp3._confirm_exit_lose_progress()
+		await process_frame
+		check(sp3._exit_confirm != null, "无身份点退出 → 弹出 ConfirmationDialog")
+		if sp3._exit_confirm:
+			check(sp3._exit_confirm.dialog_text.contains("丢失本局进度"), "确认文案含「丢失本局进度」：" + sp3._exit_confirm.dialog_text)
+			sp3._exit_confirm.canceled.emit()
+			await process_frame
+			check(sp3._exit_confirm == null, "取消 → 弹窗关闭，面板仍在")
+			check(is_instance_valid(sp3), "取消 → 面板未退出")
+		check(sp3.has_method("_exit_with_save"), "存档路径方法 _exit_with_save 存在（已登录先存再退）")
+		# 分支判定：有身份（账号）→ 存档再退；游客有稳定身份（云端存档）→ 同样存档不丢进度
+		if auth:
+			auth.current_auth_state = auth.AuthState.LOGGED_IN
+			check(sp3._can_autosave(), "已登录 → _can_autosave=true（退出先存档）")
+			auth.current_auth_state = auth.AuthState.GUEST
+			var api: Node = root.get_node_or_null("/root/APIManager")
+			var has_ident: bool = api != null and bool(api.call("has_identity"))
+			check(sp3._can_autosave() == has_ident, "游客态 _can_autosave 与 APIManager.has_identity() 一致（=%s，游客有云端存档也走存档分支）" % str(has_ident))
+		sp3.queue_free()
+		await process_frame
+
+		# 9) 退出动作可用性：logout 调用不抛错、状态回落 GUEST；SceneLoader 依赖就绪
 		if auth:
 			var prev_state = auth.current_auth_state
 			auth.logout()
