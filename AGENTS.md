@@ -972,3 +972,26 @@ NO other objects, isolated, game asset
 - **C SKIP 三态**（`scripts/run_ci.sh`）：新增 `skip()`/`SKIP_LIST`，汇总 `通过 N / 跳过 M / 失败 K`，跳过项单独列名+原因，失败 0 即退出 0；`test_dialogue_no_hang` 标 SKIP——`--script` 模式 autoload 编译期未注册（`dialogue_manager.gd:38 _ready` 内引用 DialogueEventBus 报 Identifier not found），project.godot 已注册仅 -s 不加载，属环境限制。
 - **防复发**：p5_3 新增一致性断言遍历 SCENE_ART 全表验证文件真实存在（若早有它，sc_02_garden.jpg bug 早被抓）。注入验证 3 次全过：①SCENE_ART 路径注入 `.jpg_INJECTED`→SCENE_ART_FAIL；②p3 改回 NPC_PORTRAITS→编译期 Parse Error；③sc_01_lab 注入→scene_exists/scene_load/art_consistency 三 FAIL；还原后全绿+git 干净。
 - **p3_art_check UI 段历史真相**：`难度选择界面.png`/`推理墙_思维殿堂界面.png`/`normalized/难度选择界面_16x9.png` **从基线起就是从未落地的规划文件名**（git 全程无此资源），UI 参考图段改为 `_scan_texture_dir()` 遍历 textures/ 实际文件逐个 load，缺图即 FAIL——断言强度不降反升（真实 5 张 jpg 此前从未被检查）。
+
+## Web 白屏根因与预防（2026-12-09）
+
+**现象**：刷新预览后整页灰白，console 报 `SCRIPT ERROR: Parse Error: Could not resolve super class inheritance from "DetectiveScene"`（scene1.gd:1）+ `Failed to load script res://scripts/scene/scene1.gd`。
+
+**根因链**：`detective_scene.gd` 源码存在多个 **GDScript 解析级错误**（作用域/类型推断/实参类型不匹配）→ 源码 `GDScript::reload` 失败 → `class_name DetectiveScene` 无法注册 → **所有 extends DetectiveScene 的脚本**（scene1~8、test_scene1_*）连锁解析失败 → 场景无法实例化 → 浏览器白屏。导出 savepack 阶段同样报此错（编辑器 export 进程也走 reload 源码路径）——**两处报错同根**，不是 -s 模式限制。
+
+**错误清单（上一轮设置面板改造遗留，被旧 .gdc 缓存掩盖数月）**：
+- `_show_casebook_interactive`：`var sc := ScrollContainer` 与 `var sc: String`（循环内）、`for sc in scene_order` 同作用域撞名 → ScrollContainer 改名 `sc_box`（GDScript 无块级作用域，循环内 var 提升到函数作用域）
+- `chains.sort_custom` lambda：`var a_done := a["ratio"] >= ...` → Variant 推断失败 → 显式 `: bool`
+- `_on_casebook_chain_clicked`：`_open_wall(src, chain_id, focus_ids)` 实参对不上签名（hypothesis 应为 Dictionary、on_verify 应为 Callable）→ 补全参数并用 `{}, Callable()...` 占位 + `chain_id/focus_ids` 落到 focus_* 位置
+- `_l1_consume_injects`：`var is_last := (i == ...)` → 显式 `: bool`；`_mk_node(..., nxt, mood)` 把 mood 传到 grants(Array) → mood 移回第 7 参
+- `scene8.gd:225`：`var start_id := pre_nodes[0].id`（Array[Resource] 元素属性）→ 显式 `: String`
+
+**机制教训**：
+- GDScript 分析器**逐函数报错，一函数出错即中止该文件后续分析** → 修复后要**反复 load 验证**直到零错误（`--headless --path . --script` 循环跑 /tmp 探针脚本）
+- `--path . --script` 模式**不加载 autoload** → `Identifier not found: DifficultyManager/SaveSystem` 是假错，别当真修复
+- **浏览器/导出的唯一权威编译验证**：`--export-release "Web"` 时 savepack 强制 reload 全部源码，日志里 SCRIPT ERROR 必须为 0 才算干净
+- 旧 .gdc 缓存会掩盖源码错误（编辑器增量编译失败时旧的编译产物继续生效）→ **改 .gd 后务必做一次干净导出验证**（`rm -rf .godot` 可选，导出日志是硬校验）
+
+**修复度量**：Web preset（preset.0）`script_export_mode=2`→`1`（纯字节码，Web 无需源码；其余 preset 保持 2）；导出日志 SCRIPT ERROR=0；`--main-pack` 无错；CI 31/1/0。
+
+**浏览器验证手法（playwright + chromium）**：`python3 serve_web.py --directory godot_project/web_build`（8081）→ 脚本开新 context 打开页面 → 断言：canvas 尺寸正确、`[ClueSystem] AUTOLOAD_READY`/`[APIManager] 游客身份就绪` 日志出现、console 无 error、截图像素唯一色 >1 万（灰屏≈1-2 色）。**裸 `python3 -m http.server` 也能跑**（本项目未依赖 COOP/COEP，无 SharedArrayBuffer 需求，webrelease 模板单线程）。

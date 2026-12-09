@@ -222,7 +222,7 @@ func _enter_transition() -> void:
 		"low":
 			pre_nodes.append(_mk_node("z8l","华生","（长叹一声）总算是……结束了。说实话，到最后我还有几环没太想通。","click",["z8l2"]))
 			pre_nodes.append(_mk_node("z8l2","福尔摩斯","（拍拍他的肩）正常。真相这种东西，不到最后一块拼图落位，永远是散的。","click",["z0"],[],"从容"))
-	var start_id := pre_nodes[0].id if not pre_nodes.is_empty() else "z0"
+	var start_id: String = pre_nodes[0].id if not pre_nodes.is_empty() else "z0"
 	_start_dialogue(pre_nodes + [
 		_mk_node("z0","福尔摩斯","（点燃烟斗，望着窗外的雨）华生，你看——这就是人性。一个人可以为了复仇横跨半个世界，也可以因为一个女孩的死变成魔鬼。","click",["z1"]),
 		_mk_node("z1","华生","那他……是好人还是坏人？","click",["z2"]),

@@ -269,7 +269,7 @@ func _show_casebook_interactive() -> void:
 	drag_bar.position = Vector2(0, 0); drag_bar.size = Vector2(1000, 64)
 	drag_bar.mouse_filter = Control.MOUSE_FILTER_STOP; o.add_child(drag_bar)
 	WindowDrag.make_draggable(o, drag_bar)
-	var sc := ScrollContainer.new(); sc.position = Vector2(30, 70); sc.size = Vector2(940, 590)
+	var sc_box := ScrollContainer.new(); sc_box.position = Vector2(30, 70); sc_box.size = Vector2(940, 590)
 	var ct := Control.new()
 	var yy: float = 0.0
 
@@ -353,8 +353,8 @@ func _show_casebook_interactive() -> void:
 		var chains: Array = by_scene[sc]
 		# 同场景：未完成(ratio<0.8)在前，已完成在后
 		chains.sort_custom(func(a, b):
-			var a_done := a["ratio"] >= 0 and a["ratio"] >= 0.8
-			var b_done := b["ratio"] >= 0 and b["ratio"] >= 0.8
+			var a_done: bool = a["ratio"] >= 0 and a["ratio"] >= 0.8
+			var b_done: bool = b["ratio"] >= 0 and b["ratio"] >= 0.8
 			if a_done != b_done:
 				return -1 if not a_done else 1
 			return a["cid"] < b["cid"])
@@ -414,7 +414,7 @@ func _show_casebook_interactive() -> void:
 			ct.add_child(n); yy += 28
 
 	ct.custom_minimum_size = Vector2(920, yy)
-	sc.add_child(ct); o.add_child(sc)
+	sc_box.add_child(ct); o.add_child(sc_box)
 	var cl := Button.new(); cl.text = "关闭"; cl.position = Vector2(430, 670); cl.size = Vector2(140, 45)
 	cl.add_theme_color_override("font_color", Color(0.85, 0.75, 0.45)); cl.add_theme_font_size_override("font_size", 20)
 	cl.pressed.connect(_close_modal); o.add_child(cl); add_child(o)
@@ -431,9 +431,9 @@ func _on_casebook_chain_clicked(chain_id: String) -> void:
 	# 教学关（scene1）用 source 指定链，正式场景用全案墙
 	if scene_id() == "scene1":
 		var src: String = "watson" if chain_id.begins_with("CH01W") else "messenger"
-		_open_wall(src, chain_id, focus_ids)
+		_open_wall(src, {}, Callable(), Callable(), false, {}, chain_id, focus_ids)
 	else:
-		_open_wall("", chain_id, focus_ids)
+		_open_wall("", {}, Callable(), Callable(), false, {}, chain_id, focus_ids)
 
 
 ## Phase 3.4：案件进程轴——跨场景汇总已点亮里程碑与推理链概况。
@@ -750,11 +750,11 @@ func _l1_consume_injects(nodes: Array, start_id: String) -> Array:
 			var sp: String = str(d.get("speaker", ""))
 			var txt: String = str(d.get("text", ""))
 			var mood: String = str(d.get("mood", ""))
-			var is_last := (i == inject_arr.size() - 1)
+			var is_last: bool = i == inject_arr.size() - 1
 			var nxt: Array = []
 			if is_last:
 				nxt = [start_id]
-			inject_all.append(_mk_node(nid, sp, txt, "click", nxt, mood))
+			inject_all.append(_mk_node(nid, sp, txt, "click", nxt, [], mood))
 	_l1_pending_injects.clear()
 	if inject_all.is_empty():
 		return [nodes, start_id]
