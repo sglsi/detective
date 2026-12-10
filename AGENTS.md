@@ -326,6 +326,22 @@ CREATE INDEX idx_game_saves_user_case ON game_saves (user_id, case_id, updated_a
 
 **端到端验证（2026-12-10 实测后清理）**：注册 201（JWT+）→ 注册 token 写档 200 → me `valid:true` → 重新登录 200 → 登录写档 200 → 存档列表 count=2（用户空间）→ 游客读档 404（身份隔离正确）→ 错密码 401「邮箱或密码错误」；CI 31/0/0、api_test 20/20。验证后清理全部测试账号，auth.users 只剩 222222/111111/333333。
 
+## 登录后 401 排查结论（2026-12-11）
+
+**用户报告**：登录后控制台出现 `[GameManager] 存档后上报进度缺少 case_id` warning + `POST /api/saves 401` + `GET /api/saves 401`。
+
+**取证结论（后端无缺陷，修复已生效）**：
+- 后端日志 `/tmp/coze-backend.log` 时间线：**全部 4 个 401 都发生在最后一次 `POST /api/auth/login 200` 之前**；登录成功后 `GET /api/saves 200`、`GET /api/progress 200`、`POST /api/saves 200` 全绿。
+- probe 脚本经 5000 代理链路实测：登录 200 → GET saves 200 → me `valid:true` → POST saves 200。
+- playwright 全新浏览器 context 打开 `http://127.0.0.1:5000/index.html`：无 401、无 case_id warning（游客 `GET /api/saves` 带 `X-Guest-ID` 返回 200）。
+
+**根因**：浏览器 IndexedDB 残留**修复前登录会话的旧 token**（`session.json`，12-10 修复前签发；超时/失效）。启动时 `_restore_session()` 恢复该 token 写入 `APIManager.auth_token` → 在 `_verify_restored_session()`（`GET /api/auth/me`）校验完成前，客户端用旧 token 发出的自动存/读档请求全部 401；me 返回 `valid:false` → 前端 `handle_auth_expired()` 自愈降级游客 → 用户重新登录换新 token → 请求全转 200。控制台里的 401 是登录完成前的瞬态流量。
+
+**经验**：
+- **排查"登录后 401"先看后端日志的请求时序**：401 全在 login 200 之前 = 旧 token 残留瞬态，不是后端回归；后端 `/api/health` 3000/5000 双通且 probe 长链路全 200 即可排除服务侧。
+- **前端自愈链**：401 → `_note_auth_failure()` 清 token + `auth_expired` 广播 → AuthManager 降级游客；`/api/auth/me` 对失效 token 恒 200 + `valid:false`（设计如此，不是缺陷）。用户侧解法：硬刷新 + 重新登录即可，无需清站数据。
+- **GameManager case_id warning 与 401 无因果**：`_on_game_saved()` 里 `_resolved_case_id()` 为空（未进任何案件时存档）→ 跳过进度上报并告警，属正常守卫。
+
 ## 通用 Skill
 
 ### Godot 游戏元素生成器
