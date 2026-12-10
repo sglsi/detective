@@ -1,19 +1,23 @@
 // JWT 认证中间件
 //
 // 支持两种 token 来源：
-//   1. 本地模式：后端用 JWT_SECRET 签发并验证（StorageAdapter 本地模式）
-//   2. Supabase 模式：验证 Supabase Auth 签发的 JWT（用 JWT_SECRET 或 SUPABASE_JWT_SECRET）
+//   1. 本地模式（SQLite）：后端用 JWT_SECRET 签发并验证（jsonwebtoken）
+//   2. Supabase 模式：验证 Supabase Auth 签发的 access_token —— 本地没有 Supabase
+//      项目的 JWT secret，无法验签，改用官方受信接口 supabase.auth.getUser(token)
+//      做实质校验（每次一个轻量网络往返；登录/归档场景频率低，可接受）
 //
-// 两种方式统一通过 jsonwebtoken 验证，payload.sub 即为 userId。
+// 两种方式最终都得到 userId（payload.sub / auth.users.id）。
 // 游客模式：从请求头 X-Guest-ID 提取 guestId，不要求 token。
 
 const jwt = require('jsonwebtoken');
+const { isLocalMode } = require('../db/storage');
+const { getSupabaseAnon } = require('../db/supabase');
 
 function _secret() {
   return process.env.JWT_SECRET || process.env.SUPABASE_JWT_SECRET || 'dev_local_secret_change_me_in_production';
 }
 
-function authRequired(req, res, next) {
+async function authRequired(req, res, next) {
   const authHeader = req.headers.authorization;
 
   // 游客模式：允许通过 X-Guest-ID 访问（受限接口）
@@ -32,9 +36,22 @@ function authRequired(req, res, next) {
   const token = authHeader.split(' ')[1];
 
   try {
-    const decoded = jwt.verify(token, _secret());
-    req.userId = decoded.sub || decoded.user_id;
-    req.userEmail = decoded.email;
+    if (isLocalMode()) {
+      const decoded = jwt.verify(token, _secret());
+      req.userId = decoded.sub || decoded.user_id;
+      req.userEmail = decoded.email;
+      req.isGuest = false;
+      return next();
+    }
+    // Supabase 模式：登录返回的 access_token 必须经 Supabase Auth 验证，
+    // 不能拿本地 fallback 密钥验签（否则登录后所有带 token 的请求全 401，
+    // 客户端被静默降级为游客 —— 2026-12-09 222222 账号"登录成功却以游客存档"根因）。
+    const { data, error } = await getSupabaseAnon().auth.getUser(token);
+    if (error || !data.user) {
+      return res.status(401).json({ error: '认证令牌无效或已过期' });
+    }
+    req.userId = data.user.id;
+    req.userEmail = data.user.email;
     req.isGuest = false;
     next();
   } catch (err) {

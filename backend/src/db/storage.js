@@ -517,8 +517,14 @@ class SQLiteStorage extends StorageAdapter {
 class SupabaseStorage extends StorageAdapter {
   constructor() {
     super();
-    const { getSupabaseAdmin } = require('./supabase');
+    const { getSupabaseAdmin, getSupabaseAnon } = require('./supabase');
+    // admin client 专用于表读写 + admin API；登录/注册/换 token 一律走独立
+    // anon client —— 否则 signInWithPassword 会把用户 session 写进 admin client，
+    // 后续所有表请求都带用户 token 以 authenticated 身份执行，而公共表 RLS
+    // 全开且无 policy，表现就是 SELECT 静默空、INSERT 报 RLS violation
+    // （2026-12-09「登录后存档 500」根因）。
     this.getSupabase = getSupabaseAdmin;
+    this.authClient = getSupabaseAnon();
   }
 
   async registerUser({ email, password, username, phone }) {
@@ -533,24 +539,32 @@ class SupabaseStorage extends StorageAdapter {
       username: username || email.split('@')[0],
       email, phone: phone || null, is_guest: false,
     });
-    // Supabase 模式下注册后同样签发本地 JWT（与 SQLite 模式行为一致），
-    // 避免客户端「自认已登录却无凭据」→ 云端请求 401。
-    const token = signJwt({ sub: authData.user.id, email });
-    return { id: authData.user.id, username: username || email.split('@')[0], email, token };
+    // 注册后立即签发正规 Supabase access_token（走 anon client，理由同 loginUser）：
+    // 若沿用本地 signJwt，Supabase 模式下中间件 getUser 验不过 → 注册即 401 → 静默降级游客。
+    const { data: sd, error: se } = await this.authClient.auth.signInWithPassword({ email, password });
+    if (se) throw { status: 500, message: '账号已创建，但登录会话签发失败，请直接登录' };
+    return {
+      id: authData.user.id,
+      username: username || email.split('@')[0],
+      email,
+      token: sd.session.access_token,
+      refresh_token: sd.session.refresh_token,
+    };
   }
 
   async loginUser({ email, password }) {
-    const supabase = this.getSupabase();
-    // 先走 bcrypt 正常校验（Supabase auth.signInWithPassword）
-    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+    // 密码认证必须走 anon client（this.authClient）：拿 Supabase 签发的 access_token。
+    // 若在 admin client 上 signInWithPassword，用户 session 会污染表读写 client，
+    // 后续所有 .from() 都以 authenticated 角色 + RLS（无 policy）执行 → 写档报错。
+    const { data, error } = await this.authClient.auth.signInWithPassword({ email, password });
     if (error) {
       // bcrypt 失败 → 懒迁移回退：若该邮箱存在 legacy scrypt 哈希，校验通过则
       // 立即升级为 bcrypt 并返回与正常登录一致的响应（见 AGENTS.md「老账号原密码懒迁移」）
-      const legacy = await this._tryLegacyLogin(supabase, { email, password });
+      const legacy = await this._tryLegacyLogin({ email, password });
       if (!legacy) throw { status: 401, message: '邮箱或密码错误' };
       return legacy;
     }
-    const { data: profile } = await supabase
+    const { data: profile } = await this.getSupabase()
       .from('profiles').select('username, is_guest').eq('id', data.user.id).single();
     return {
       token: data.session.access_token,
@@ -562,7 +576,8 @@ class SupabaseStorage extends StorageAdapter {
   // legacy scrypt 回退：校验通过 → 升级 bcrypt + 删 legacy 行 → 返回正常登录响应；
   // 校验失败 / 无 legacy 记录 / 缺 profiles → null（调用方按普通 401 处理）。
   // 升级失败（admin API 不可用等）→ 降级仍允许登录（本地 JWT），legacy 行保留，打 WARN。
-  async _tryLegacyLogin(supabase, { email, password }) {
+  async _tryLegacyLogin({ email, password }) {
+    const supabase = this.getSupabase();
     const { data: legacy } = await supabase
       .from('legacy_password_hashes')
       .select('salt_hex, derived_hex')
@@ -586,8 +601,9 @@ class SupabaseStorage extends StorageAdapter {
       if (upErr) throw new Error(upErr.message);
       await supabase.from('legacy_password_hashes').delete().eq('email', email);
       console.log(`[legacy-auth] upgraded ${email}`);
-      // 升级成功：重走一次 bcrypt 登录，响应与正常登录逐字段一致
-      const { data: d2, error: e2 } = await supabase.auth.signInWithPassword({ email, password });
+      // 升级成功：重走一次 bcrypt 登录（走 anon client，理由同 loginUser），
+      // 响应与正常登录逐字段一致
+      const { data: d2, error: e2 } = await this.authClient.auth.signInWithPassword({ email, password });
       if (!e2) {
         return {
           token: d2.session.access_token,
@@ -733,22 +749,26 @@ class SupabaseStorage extends StorageAdapter {
 // ============================================================
 let _storage = null;
 
+// 存储后端判定：local / supabase / auto 三态统一入口。
+// getStorage() 与 isLocalMode() 必须共用同一判据 —— 若认证判定与存储后端脱节
+// （如 STORAGE_MODE=local 走 SQLite，但 isLocalMode 只看 env URL 返回 false），
+// 本地签发的 JWT 会被送去 Supabase getUser 验证而 401（2026-12-09 CI 回归暴露）。
+function resolveStorageMode() {
+  const mode = (process.env.STORAGE_MODE || 'auto').toLowerCase();
+  if (mode === 'local') return 'local';
+  if (mode === 'supabase') return 'supabase';
+  // auto: 仅当 SUPABASE_URL 和 SERVICE_KEY 均为真实非空值时使用 Supabase
+  // （平台注入的 COZE_SUPABASE_* 同样视为已配置 —— 否则托管环境会退回本地
+  //   SQLite，沙箱重建后存档连同数据库文件一起消失）
+  const url = process.env.SUPABASE_URL || process.env.COZE_SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_KEY || process.env.COZE_SUPABASE_SERVICE_ROLE_KEY;
+  const configured = !!(url && key && !url.includes('your-project') && !key.includes('your-service'));
+  return configured ? 'supabase' : 'local';
+}
+
 function getStorage() {
   if (_storage) return _storage;
-  const mode = (process.env.STORAGE_MODE || 'auto').toLowerCase();
-  let useSupabase;
-  if (mode === 'local') {
-    useSupabase = false;
-  } else if (mode === 'supabase') {
-    useSupabase = true;
-  } else {
-    // auto: 仅当 SUPABASE_URL 和 SERVICE_KEY 均为真实非空值时使用 Supabase
-    // （平台注入的 COZE_SUPABASE_* 同样视为已配置 —— 否则托管环境会退回本地
-    //   SQLite，沙箱重建后存档连同数据库文件一起消失）
-    const url = process.env.SUPABASE_URL || process.env.COZE_SUPABASE_URL;
-    const key = process.env.SUPABASE_SERVICE_KEY || process.env.COZE_SUPABASE_SERVICE_ROLE_KEY;
-    useSupabase = !!(url && key && !url.includes('your-project') && !key.includes('your-service'));
-  }
+  const useSupabase = resolveStorageMode() === 'supabase';
   if (useSupabase) {
     console.log('  [storage] 使用 Supabase 后端');
     _storage = new SupabaseStorage();
@@ -760,9 +780,7 @@ function getStorage() {
 }
 
 function isLocalMode() {
-  const url = process.env.SUPABASE_URL || process.env.COZE_SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_KEY || process.env.COZE_SUPABASE_SERVICE_ROLE_KEY;
-  return !(url && key);
+  return resolveStorageMode() === 'local';
 }
 
 module.exports = { StorageAdapter, SQLiteStorage, SupabaseStorage, getStorage, isLocalMode, hashPassword, verifyPassword, signJwt };

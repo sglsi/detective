@@ -305,6 +305,27 @@ CREATE INDEX idx_game_saves_user_case ON game_saves (user_id, case_id, updated_a
 
 **验证结论（2026-12-07，临时账号 legacy_test@example.com 实测后清理）**：首次登录走 scrypt 回退成功、legacy 行删除、encrypted_password 变 `$2a$`；二次登录走 bcrypt 仍成功；错误密码 401 文案一致。**222222 账号当前仍是随机临时密码状态**（last_sign_in=null、meta 未动），等真实用户首次用原密码登录时才触发升级。
 
+## Supabase 登录令牌验证与 RLS 修复（2026-12-10）
+
+**用户报告**：222222@163.com 登录一切正常、可正常游戏，保存时才发现是以游客身份进行。全程无任何错误提示（username/密码没验过），console 里 `/api/saves/slot/0`、`/api/progress`、`/api/saves` 全是 401。形成「一切正常」假象的正是**静默降级**：认证接口返回成功（页面正常），但后续带 token 的请求全 401 → AuthManager 降级为游客，玩家毫无感知。
+
+**根因链（两层，缺一不可）**：
+
+1. **token 验证路径**：环境没有 `SUPABASE_JWT_SECRET`/`JWT_SECRET`，Supabase 签发的 access_token 无法用本地 `jwt.verify(token, fallback_secret)` 验签 → `authRequired` 把所有带 Supabase token 的请求判 401（登录/注册成功但后续全 401）→ 前端静默降级游客。同样影响 `GET /api/auth/me`（启动恢复会话时把有效 token 判失效 → 降级第一道门）。
+2. **RLS 污染（连带暴露）**：修好 token 验证后写完档报 500 `new row violates row-level security policy for table "game_saves"`。根因：SupabaseStorage 原先在 **admin client（service_role）** 上执行 `signInWithPassword`，成功后把用户 session 写进该 client 内存态 → 后续所有 `.from()` 请求都带用户 token、以 `authenticated` 身份执行，而公共表 RLS 全开且 **policy 为空** → SELECT 静默空、INSERT 报 RLS violation（profile/存档全查不到/写不进，数据"凭空消失"）。
+
+**修复（2026-12-10）**：
+- **`backend/src/middleware/auth.js`**：`authRequired` 改 async；`isLocalMode()===true` 走本地 `jwt.verify(token,_secret())`；否则走 `supabase.auth.getUser(token)`（官方受信验证，替代不可能实现的本地验签），设置 `req.userId=data.user.id / req.userEmail / req.isGuest=false`。游客分支不变。
+- **`backend/src/routes/auth.js`**：`GET /api/auth/me` 同样按 isLocalMode 分流（本地验签 / Supabase getUser），失效 token 一律 `valid:false, reason:'invalid_token'`。
+- **`backend/src/db/storage.js`**：
+  - SupabaseStorage 拆双 client：`getSupabase()` **仍然是 admin client（表读写 + admin API）**；新增 `this.authClient = getSupabaseAnon()` **只用于登录/注册换 token**。`loginUser`/`_tryLegacyLogin` 重登/`registerUser` 的 `signInWithPassword` 全部走 `authClient`，admin client 永不沾染用户 session，表操作以 service_role 身份绕过 RLS。
+  - `registerUser` 注册后签发的 token 由本地 `signJwt` 改为 `authClient` 重登换的**正规 Supabase access_token**（本地 JWT 在 Supabase 模式同样过不了 getUser → 注册即 401 → 静默降级游客）。
+  - `resolveStorageMode()` 统一 `isLocalMode()` 与 `getStorage()` 的判据（`STORAGE_MODE=local` 时 isLocalMode 必须 true；原先只看 env URL/key，CI 本地模式下认证跑 Supabase 路径 401）。
+
+**222222 账号现状（2026-12-10 实测）**：legacy_password_hashes 已空、encrypted_password 已 `$2a$`、last_sign_in 非 null —— **懒迁移已在其上次"看似成功"的登录时触发**（scrypt 校验通过→升级 bcrypt→删 legacy 行→拿到 Supabase token），只是当时 token 验证路径坏了导致后续 401 降级游客。如今修复后，**222222 用原密码登录走 bcrypt 直通**（不再需要 legacy 回退），登录态全程保持，存档进 auth.users 用户空间。
+
+**端到端验证（2026-12-10 实测后清理）**：注册 201（JWT+）→ 注册 token 写档 200 → me `valid:true` → 重新登录 200 → 登录写档 200 → 存档列表 count=2（用户空间）→ 游客读档 404（身份隔离正确）→ 错密码 401「邮箱或密码错误」；CI 31/0/0、api_test 20/20。验证后清理全部测试账号，auth.users 只剩 222222/111111/333333。
+
 ## 通用 Skill
 
 ### Godot 游戏元素生成器

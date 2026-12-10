@@ -3,7 +3,8 @@ const express = require('express');
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 const jwt = require('jsonwebtoken');
-const { getStorage } = require('../db/storage');
+const { getStorage, isLocalMode } = require('../db/storage');
+const { getSupabaseAnon } = require('../db/supabase');
 const { guestMiddleware, getSecret } = require('../middleware/auth');
 
 // POST /api/auth/register — 用户注册
@@ -84,12 +85,27 @@ router.post('/guest', guestMiddleware, async (req, res) => {
 // 若返回 401，浏览器控制台会对每次启动都留下一条红色
 // "Failed to load resource: 401"，用户会误以为程序坏了。
 // 因此改为 200 + `valid` 布尔字段，由客户端自行判断。
-router.get('/me', (req, res) => {
+router.get('/me', async (req, res) => {
   const header = req.headers.authorization || '';
   if (!header.startsWith('Bearer ')) {
     return res.json({ valid: false, reason: 'no_token', user_id: '', email: '', is_guest: false });
   }
   try {
+    if (!isLocalMode()) {
+      // Supabase 模式：登录接口返回的 access_token 由 Supabase Auth 签发，本地没有它的
+      // JWT secret 无法验签，必须走官方受信接口 getUser 做实质校验（本地 fallback 密钥
+      // 只用于本地 SQLite 模式签发的 token）。
+      const { data, error } = await getSupabaseAnon().auth.getUser(header.slice(7));
+      if (error || !data.user) {
+        return res.json({ valid: false, reason: 'invalid_token', user_id: '', email: '', is_guest: false });
+      }
+      return res.json({
+        valid: true,
+        user_id: data.user.id,
+        email: data.user.email || '',
+        is_guest: false,
+      });
+    }
     const decoded = jwt.verify(header.slice(7), getSecret());
     return res.json({
       valid: true,
@@ -98,7 +114,7 @@ router.get('/me', (req, res) => {
       is_guest: false,
     });
   } catch (err) {
-    // 签名不符 / 已过期 —— 明确告知客户端"这枚令牌不再可用"
+    // 签名不符 / 已过期 / 网络异常 —— 明确告知客户端"这枚令牌不再可用"
     return res.json({ valid: false, reason: 'invalid_token', user_id: '', email: '', is_guest: false });
   }
 });
