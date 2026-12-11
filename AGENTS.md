@@ -342,6 +342,30 @@ CREATE INDEX idx_game_saves_user_case ON game_saves (user_id, case_id, updated_a
 - **前端自愈链**：401 → `_note_auth_failure()` 清 token + `auth_expired` 广播 → AuthManager 降级游客；`/api/auth/me` 对失效 token 恒 200 + `valid:false`（设计如此，不是缺陷）。用户侧解法：硬刷新 + 重新登录即可，无需清站数据。
 - **GameManager case_id warning 与 401 无因果**：`_on_game_saved()` 里 `_resolved_case_id()` 为空（未进任何案件时存档）→ 跳过进度上报并告警，属正常守卫。
 
+## 未进案件自动存档致 400 与存档覆盖（2026-12-11，已修复）
+
+**用户报告**：401 修好后，硬刷新仍报 `POST /api/saves 400 (Bad Request)` + `[GameManager] 存档后上报进度缺少 case_id，已跳过`。
+
+**根因链**：登录/网络恢复 → `GameManager._on_connectivity_changed(online=true)` → `_sync_cloud_save()` → `SaveManager.save_game()`；玩家此时还在**主菜单**（`current_case_id` 为空）→ `_build_save_data()` 产出 `case_id: ""` → `save_to_slot(0)` **先写本地槽位 0**（用空数据覆盖真实存档）→ 再 POST → 后端 `routes/saves.js` 校验 `!saveData.case_id` → 400「缺少 case_id」。后端拒绝是对的：`upsertSave` 按 `(user_id, slot)` 覆盖，若放行空档会污染玩家云端存档。
+
+**修复（三处，`godot_project/autoload/`）**：
+- `save_manager.gd save_to_slot()`：`_build_save_data()` 后校验 `case_id`，为空直接返回 `{error:true, message:"尚未进入案件，没有可保存的进度"}`，**不写盘不发请求**——兜住所有调用方（badge_system / side_panel / settings_panel 等）。
+- `game_manager.gd _sync_cloud_save()`：加 `_resolved_case_id().is_empty()` 早退，登录态主菜单不再触发无意义存档。
+- **历史污染档降级**：`get_slot_meta()` 把 `case_id` 为空的档视为 `exists:false`；`load_slot()` / `has_any_save()` 改走 `get_slot_meta()` 判断（原先 `FileAccess.file_exists` 会把空档当成有效档，读档读到空进度且挡住云端权威副本回填）。云端有真档时自动回填。
+
+**验证**：探针 `tools/t_no_case_save_guard.gd`（9 断言：合法档可存→空 case 被拦→原档未被覆盖/时间戳未变→污染档视为不存在→`_sync_cloud_save` 无案件不写档）；CI 31/0/0；playwright 打开 5000 页面零 4xx；重导 pck（`index.pck` 158,936,524 B @ 08:21，晚于全部 .gd 修改 @ 08:20:31）。
+
+**重导 Web 构建的方法（沙箱内可用）**：
+```bash
+mkdir -p ~/.local/share/godot/export_templates/4.7.1.stable
+for z in web_release web_nothreads_release web_nothreads_debug web_debug; do
+  ln -sf /workspace/projects/godot_project/tools/godot/$z.zip ~/.local/share/godot/export_templates/4.7.1.stable/$z.zip; done
+G=/workspace/projects/godot_project/tools/godot/editor_extract/Godot_v4.7.1-stable_linux.x86_64
+$G --headless --path godot_project --import
+$G --headless --path godot_project --export-release "Web" godot_project/web_build/index.html
+```
+**导出会覆盖 `index.html` 的两处手工补丁，必须重打**：① `<head>` 内 `Cache-Control: no-store / Pragma / Expires` 防缓存 meta（模板里没有）；② `engine.startGame({...})` 里 `'mainPack': 'index.pck?v=<时间戳>'`（不加则浏览器可能用旧 pck 缓存）。
+
 ## 通用 Skill
 
 ### Godot 游戏元素生成器

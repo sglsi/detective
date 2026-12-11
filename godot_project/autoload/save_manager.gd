@@ -67,7 +67,7 @@ func slot_path(slot: int) -> String:
 ## 是否存在任意槽位存档（用于「继续游戏」可用性）
 func has_any_save() -> bool:
 	for i in SLOT_COUNT:
-		if FileAccess.file_exists(slot_path(i)):
+		if get_slot_meta(i).get("exists", false):
 			return true
 	return false
 
@@ -81,6 +81,10 @@ func get_slot_meta(slot: int) -> Dictionary:
 	file.close()
 	var json = JSON.parse_string(text)
 	if not json:
+		return {"slot": slot, "exists": false, "timestamp": 0, "scene_id": "", "case_id": "", "difficulty": 0, "label": ""}
+	# 空 case_id 的档是历史缺陷产物（未进案件时被自动存档覆盖）：视为不存在，
+	# 否则「继续游戏」会load到空进度，且会挡住云端权威副本回填。
+	if str(json.get("case_id", "")).strip_edges().is_empty():
 		return {"slot": slot, "exists": false, "timestamp": 0, "scene_id": "", "case_id": "", "difficulty": 0, "label": ""}
 	return {
 		"slot": slot,
@@ -182,6 +186,10 @@ func save_to_slot(slot: int) -> Dictionary:
 	if slot < 0 or slot >= SLOT_COUNT:
 		return {"error": true, "message": "无效存档槽位: " + str(slot)}
 	_build_save_data()
+	# 尚未进入任何案件（主菜单/登录界面）时没有进度可存：写下去会用空数据
+	# 覆盖玩家真实存档，上传也会被后端以 400「缺少 case_id」拒绝。
+	if str(save_data.get("case_id", "")).strip_edges().is_empty():
+		return {"error": true, "message": "尚未进入案件，没有可保存的进度"}
 	save_data["slot"] = slot
 	last_save_slot = slot
 
@@ -305,7 +313,7 @@ func load_slot(slot: int) -> bool:
 	if slot < 0 or slot >= SLOT_COUNT:
 		no_save_found.emit()
 		return false
-	if FileAccess.file_exists(slot_path(slot)):
+	if get_slot_meta(slot).get("exists", false):
 		return await _load_slot_file(slot)
 
 	var restored := await _restore_slot_from_server(slot)

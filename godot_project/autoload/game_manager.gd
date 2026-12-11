@@ -196,9 +196,14 @@ func _sync_cloud_data() -> void:
 
 ## 同步云端存档
 ## 判据同 _on_connectivity_changed：注册用户**且确有令牌**才走云端
+## 未进入案件（主菜单/登录界面）时没有进度可同步：此时存档的 case_id 为空，
+## 上传会被后端 400 拒绝，且空数据会覆盖本地真实存档。
 func _sync_cloud_save() -> void:
-	if not is_guest and APIManager and APIManager.has_auth_token() and SaveManager:
-		SaveManager.save_game()
+	if is_guest or APIManager == null or not APIManager.has_auth_token() or SaveManager == null:
+		return
+	if _resolved_case_id().is_empty():
+		return
+	SaveManager.save_game()
 
 # ============ 状态查询 ============
 
