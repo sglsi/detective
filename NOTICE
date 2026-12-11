@@ -1,0 +1,47 @@
+维多利亚伦敦探案（detective）
+Copyright (C) 2026 sglsi
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE.  See the GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License along
+with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+Commercial licensing (closed-source use, SaaS operation) is available separately;
+see LICENSE-COMMERCIAL.md.
+
+素材（图片、音频、美术资源）不适用上述许可，其权利状态见 ASSETS.md。
+
+--------------------------------------------------------------------------------
+第三方组件归属声明 / Third-Party Notices
+--------------------------------------------------------------------------------
+
+1. Godot Engine (https://godotengine.org)
+   Copyright (c) 2014-present Godot Engine contributors
+   Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur
+   Licensed under the MIT License.
+   分发本项目的导出产物时，须保留 Godot Engine 的版权与许可声明。
+
+2. Godot AI (https://github.com/Godot-AI/godot-ai)
+   Copyright (c) 2025 Godot AI contributors
+   Licensed under the MIT License.
+
+3. Zhi Mang Xing 钟齐志莽行书
+   Copyright 2018 The ZhiMangXing Project Authors
+   (https://github.com/googlefonts/zhimangxing)
+   Licensed under the SIL Open Font License, Version 1.1.
+   许可全文见 assets/ui_preview/fonts/OFL.txt。
+
+4. 1864 年斯坦福图书馆版伦敦地图（扫描件）
+   原始地图已进入公有领域。
+   具体扫描件的使用条款依来源机构而定，来源与许可记录见 ASSETS.md §4。
+
+--------------------------------------------------------------------------------
+
+完整清单见 THIRD_PARTY_LICENSES.md。
