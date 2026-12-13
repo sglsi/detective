@@ -15,6 +15,15 @@ signal game_loaded(save_id: String, case_id: String)
 signal save_sync_failed(error: String)
 signal no_save_found
 
+# ============ 存档结果状态 ============
+# 只用 error 布尔无法区分「真同步成功」与「只存了本机」，是「显示已保存、其实没上云」
+# 的根源。所有保存路径统一返回带 status 的结果，UI 按 status 如实提示。
+const STATUS_SYNCED := "synced"              # 本地写成功 + 云端同步成功
+const STATUS_QUEUED := "queued"              # 本地写成功 + 离线入队（尚未同步）
+const STATUS_CLOUD_FAILED := "cloud_failed"  # 本地写成功 + 云端同步失败
+const STATUS_LOCAL_FAILED := "local_failed"  # 本地写盘失败
+const STATUS_BLOCKED := "blocked"            # 无可保存进度 / 无效槽位
+
 # ============ 数据 ============
 
 var save_data: Dictionary = {}
@@ -181,35 +190,84 @@ func _on_connectivity_changed(online: bool) -> void:
 func save_game() -> Dictionary:
 	return await save_to_slot(0)
 
-## 保存到指定槽位（0..SLOT_COUNT-1）。本地槽位文件为权威；注册用户在线时再镜像云端。
+## 保存到指定槽位（0..SLOT_COUNT-1）。本地槽位文件为权威；有身份时再镜像云端。
+## 返回结构（所有保存路径一致）：
+##   status       : STATUS_* 五种之一
+##   error        : true 仅表示「本地没有成功写入」（cloud_failed/queued 都是 false）
+##   local_saved  : 本地槽位是否写入成功
+##   synced       : 云端是否真的同步成功
+##   queued       : 是否因离线/无网入队等待同步
+##   text         : 可直接展示给玩家的文案
 func save_to_slot(slot: int) -> Dictionary:
 	if slot < 0 or slot >= SLOT_COUNT:
-		return {"error": true, "message": "无效存档槽位: " + str(slot)}
+		return _status_result(STATUS_BLOCKED, {}, "无效存档槽位: " + str(slot))
 	_build_save_data()
 	# 尚未进入任何案件（主菜单/登录界面）时没有进度可存：写下去会用空数据
 	# 覆盖玩家真实存档，上传也会被后端以 400「缺少 case_id」拒绝。
 	if str(save_data.get("case_id", "")).strip_edges().is_empty():
-		return {"error": true, "message": "尚未进入案件，没有可保存的进度"}
+		return _status_result(STATUS_BLOCKED, {}, "尚未进入案件，没有可保存的进度")
 	save_data["slot"] = slot
 	last_save_slot = slot
 
-	# 1) 始终写入本地槽位
+	# 1) 始终写入本地槽位（权威副本）
 	var local_res = _write_slot_file(slot, save_data)
-	var result = local_res
+	if local_res.get("error", true):
+		return _status_result(STATUS_LOCAL_FAILED, local_res, str(local_res.get("message", "本地存档写入失败")))
 
 	# 2) 有可用身份（登录令牌 **或** 游客 ID）时同步到云端（仅作镜像，失败不影响本地）。
-	#    游客也必须同步：否则未注册玩家的存档只存在于浏览器本地缓存，
-	#    环境一重建就彻底消失 —— 存档是玩家资产，不能只存在本机。
 	#    ⚠️ 判据必须是 has_identity() 而不是「非游客」：客户端可能处于
 	#    「自认已登录、却没有任何凭据」的状态（注册接口未返回令牌 / 会话已被降级），
 	#    此时发出的 POST /api/saves 既无 Authorization 也无 X-Guest-ID，
 	#    后端只能回 401「未提供认证令牌」——功能没变好，只多一条控制台红字。
-	if APIManager and APIManager.is_online and APIManager.has_identity():
-		var server_res = await _save_to_server()
-		if not server_res.get("error", true):
-			result = server_res
+	if APIManager == null or not APIManager.has_identity():
+		return _status_result(STATUS_CLOUD_FAILED, local_res, "尚无可用身份，云端同步不可用")
 
-	return result
+	var server_res = await _save_to_server()
+	if not server_res.get("error", true):
+		var merged := local_res.duplicate()
+		for k in ["save_id", "timestamp"]:
+			if server_res.has(k):
+				merged[k] = server_res[k]
+		return _status_result(STATUS_QUEUED if server_res.get("queued", false) else STATUS_SYNCED, merged)
+	return _status_result(STATUS_CLOUD_FAILED, local_res, str(server_res.get("message", "云端同步失败")))
+
+## 组装统一状态结果。base 通常是本地写入的结果（保留 slot/save_id/timestamp）。
+func _status_result(status: String, base: Dictionary, message: String = "") -> Dictionary:
+	var res := base.duplicate()
+	res["status"] = status
+	res["local_saved"] = status == STATUS_SYNCED or status == STATUS_QUEUED or status == STATUS_CLOUD_FAILED
+	res["synced"] = status == STATUS_SYNCED
+	res["queued"] = status == STATUS_QUEUED
+	res["error"] = status == STATUS_LOCAL_FAILED or status == STATUS_BLOCKED
+	if message != "":
+		res["message"] = message
+	var t := status_text(status)
+	res["text"] = t if t != "" else str(res.get("message", ""))
+	return res
+
+## 状态 → 玩家可见文案
+func status_text(status: String) -> String:
+	match status:
+		STATUS_SYNCED: return "已保存并同步"
+		STATUS_QUEUED: return "已保存到本机，联网后自动同步"
+		STATUS_CLOUD_FAILED: return "已保存到本机，云端同步失败"
+		STATUS_LOCAL_FAILED: return "保存失败，请重试"
+	return ""
+
+## 统一的保存结果反馈：所有面向玩家的保存提示都走这里，避免各处自定义文案谎报成功。
+## with_time: 成功类提示后附本地时间（场景内保存的原有效果）
+func notify_result(result: Dictionary, with_time: bool = false) -> void:
+	var status := str(result.get("status", STATUS_BLOCKED))
+	var text := status_text(status)
+	if text.is_empty():
+		text = str(result.get("message", "保存失败，请重试"))
+	if with_time and status == STATUS_SYNCED:
+		text += " " + Time.get_datetime_string_from_system().replace("T", " ")
+	if status == STATUS_LOCAL_FAILED:
+		if UIManager:
+			UIManager.show_warning(text)
+	elif UIManager:
+		UIManager.show_notification(text)
 
 func _build_save_data() -> void:
 	## 从各子系统收集存档数据
@@ -280,25 +338,31 @@ func has_local_save() -> bool:
 # ============ 云端存档 ============
 
 func _save_to_server() -> Dictionary:
-	if not APIManager or not APIManager.is_online:
-		# 离线：本地缓存已由 save_game 写入，这里仅入队等待同步
+	if not APIManager:
+		return {"error": true, "synced": false, "queued": false, "message": "网络模块不可用"}
+	if not APIManager.is_online:
+		# 离线：本地缓存已由 save_to_slot 写入，这里仅入队等待网络恢复后补传。
+		# 队列只在内存里（刷新即丢），所以必须如实回报 queued，不能当作已同步。
 		APIManager._queue_request("upload_save", save_data)
 		print("[SaveManager] 离线模式，存档已入队等待同步（本地缓存已写入）")
-		return {"error": false, "save_id": "local_queued", "timestamp": last_save_timestamp}
-	
+		return {"error": false, "queued": true, "synced": false,
+			"save_id": "local_queued", "timestamp": last_save_timestamp}
+
 	var result = await APIManager.upload_save(save_data)
-	
+
 	if result.get("error", true):
-		save_sync_failed.emit(result.get("message", "存档同步失败"))
-		return result
-	
+		var msg := str(result.get("message", "存档同步失败"))
+		save_sync_failed.emit(msg)
+		return {"error": true, "queued": false, "synced": false, "message": msg}
+
 	var data = result.get("data", {})
 	last_save_id = data.get("save_id", "")
-	
+
 	print("[SaveManager] 云端存档已同步: ", last_save_id)
 	SystemEventBus.emit_signal("game_saved", last_save_id, last_save_timestamp)
 	game_saved.emit(last_save_id, last_save_timestamp)
-	return result
+	return {"error": false, "queued": false, "synced": true,
+		"save_id": last_save_id, "timestamp": last_save_timestamp}
 
 # ============ 读档操作 ============
 

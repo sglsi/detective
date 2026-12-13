@@ -362,8 +362,43 @@ for z in web_release web_nothreads_release web_nothreads_debug web_debug; do
   ln -sf /workspace/projects/godot_project/tools/godot/$z.zip ~/.local/share/godot/export_templates/4.7.1.stable/$z.zip; done
 G=/workspace/projects/godot_project/tools/godot/editor_extract/Godot_v4.7.1-stable_linux.x86_64
 $G --headless --path godot_project --import
-$G --headless --path godot_project --export-release "Web" godot_project/web_build/index.html
+# 导出目标必须写绝对路径：--path 已切到 godot_project，相对路径会被解析成 godot_project/godot_project/… 而报
+# "Target folder does not exist or is inaccessible"
+$G --headless --path godot_project --export-release "Web" /workspace/projects/godot_project/web_build/index.html
 ```
+导出后必须重打 `web_build/index.html` 的两处手工补丁（模板与导出产物都没有）：
+① `<head>` 内 `Cache-Control: no-store` / `Pragma` / `Expires` 防缓存 meta；
+② `engine.startGame({...})` 内 `'mainPack': 'index.pck?v=<时间戳>'`（不加则浏览器可能复用旧 pck 缓存）。
+
+## 存档结果可见性止血（2026-12-13）
+
+**背景**：存档丢失排查确认云端失败被四处静默吞掉——`save_to_slot` 只有 `error` 布尔，「云端同步成功 / 只存本机 / 离线入队 / 写盘失败」无法区分；离线分支返回 `error:false` 假装成功；`save_sync_failed` 全项目无监听；UI 各处无条件提示「已保存」。玩家以为存上了，实际只在本地甚至只在内存队列。
+
+**统一结果契约（`save_manager.gd`）**：`save_game()` / `save_to_slot()` / `GameManager.do_save()` / `SaveSystem.request_save()` 一律返回同一结构：
+| 字段 | 含义 |
+|---|---|
+| `status` | `synced` / `queued` / `cloud_failed` / `local_failed` / `blocked`（常量 `SaveManager.STATUS_*`） |
+| `error` | **仅在本地没写成功**时为 true（`cloud_failed` / `queued` 都是 false） |
+| `local_saved` / `synced` / `queued` | 三分量，互斥语义 |
+| `text` | 可直接展示的文案（`status_text()` 生成；`blocked` 用具体原因） |
+
+文案：`已保存并同步` / `已保存到本机，联网后自动同步` / `已保存到本机，云端同步失败` / `保存失败，请重试`。
+
+**改动要点**：
+- `save_to_slot`：本地写失败→`local_failed`；无身份→`cloud_failed`；`_save_to_server()` 返回 `queued/synced` 后分派。**离线现在会真正入队**（原先外层 `is_online` 门控使 `_save_to_server` 的离线分支成为死代码）。
+- `SaveManager.notify_result(result, with_time=false)`：**所有面向玩家的保存提示统一走它**（`local_failed` 走 `UIManager.show_warning` 橙红字色，其余普通通知）。已接入：`side_panel` 保存按钮、`settings_panel` 退出前保存、`scene1/4/5/6/7/8._do_save`、`detective_scene._do_save`（基类，覆盖 scene2/3）、scene1 两处转场自动存档。
+- `UIEventBus.show_warning(message, duration)` + `UIManager.show_warning()`（新增通道，`notification.gd` 按 `TEXT_COLOR`/`WARN_COLOR` 渲染）。
+- `notification.gd` 监听 `SaveManager.save_sync_failed` → 非阻塞横幅「云端同步失败，进度已保存在本机」，**30s 节流**（`SYNC_FAIL_TOAST_INTERVAL_MS`，`sync_fail_toasts` 计数供探针断言）。后台存档（badge / `_sync_cloud_save`）失败靠这条曝光。
+- 转场自动存档（`_save_and_transition` 等）保持静默不打扰，失败由全局横幅兜底。
+
+**探针**：`tools/t_save_status_feedback.gd`（27 断言：四态字段+文案、全局横幅、30s 节流、空案件 blocked），**不登记进 `run_ci.sh`**（CI 基线固定 31/1/0）。跑法：
+```bash
+cd backend && SQLITE_PATH=/tmp/probe_save.db STORAGE_MODE=local PORT=3100 node src/server.js &
+GODOT ... --headless --path godot_project --script res://tools/t_save_status_feedback.gd
+```
+「同步成功」用例需该隔离后端（`:3100` + `/tmp` 独立 SQLite），**不要指向 3000 正式库**。
+
+**排查经验**：判断「存档到底存没存上」看三处——`game_saves` 是否真有该 `user_id` 的行、后端日志是否出现 `POST /api/saves 200`、客户端 toast 文案（`synced` 才代表上云）。
 **导出会覆盖 `index.html` 的两处手工补丁，必须重打**：① `<head>` 内 `Cache-Control: no-store / Pragma / Expires` 防缓存 meta（模板里没有）；② `engine.startGame({...})` 里 `'mainPack': 'index.pck?v=<时间戳>'`（不加则浏览器可能用旧 pck 缓存）。
 
 ## 通用 Skill

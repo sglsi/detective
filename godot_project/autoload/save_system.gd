@@ -42,10 +42,13 @@ func peek_save_state(scene_id: String) -> Dictionary:
 ##   phase    : 场景自定义的当前阶段值（int）
 ##   data     : 场景自定义的附加状态字典（如 {"clue_ids":[...]}）
 ##   slot     : 指定存档槽位（0..2）；缺省 -1 表示自动分配（空槽位优先，满则覆盖最旧）。
-func request_save(scene_id: String, phase: int, data: Dictionary, slot: int = -1) -> void:
+## 返回 SaveManager 的统一状态结果（status/error/synced/queued/text）：
+## 场景保存按钮必须按它提示，才能区分「已同步 / 只存本机 / 已入队 / 失败」。
+func request_save(scene_id: String, phase: int, data: Dictionary, slot: int = -1) -> Dictionary:
 	if GameManager:
 		GameManager.current_scene_id = scene_id
-	await GameManager.do_save(phase, data, slot)
+		return await GameManager.do_save(phase, data, slot)
+	return {"error": true, "status": "local_failed", "message": "存档系统不可用", "text": "保存失败，请重试"}
 
 ## 真正读档：刷新 GameManager.scene_state 与 ClueSystem，返回是否成功。
 ## 场景/UI 一律经此门面读档，不要直接调 SaveManager.load_game()。

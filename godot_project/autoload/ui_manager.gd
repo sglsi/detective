@@ -50,3 +50,7 @@ func toggle_ui() -> void:
 
 func show_notification(message: String, duration: float = 3.0) -> void:
 	UIEventBus.emit_signal("show_notification", message, duration)
+
+## 警告类提示（橙红字色）：负向反馈（保存失败等）不要和普通提示同色，否则玩家分不清。
+func show_warning(message: String, duration: float = 4.0) -> void:
+	UIEventBus.emit_signal("show_warning", message, duration)

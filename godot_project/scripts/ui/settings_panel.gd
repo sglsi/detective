@@ -284,6 +284,7 @@ func _exit_with_save() -> void:
 		var r: Dictionary = await SaveManager.save_game()
 		if r.get("error", false):
 			push_warning("[settings] 退出前存档失败: " + str(r.get("message", "unknown")))
+		SaveManager.notify_result(r)
 	closed.emit()
 	queue_free()
 	if SceneLoader:

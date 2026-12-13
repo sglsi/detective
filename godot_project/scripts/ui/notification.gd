@@ -12,6 +12,15 @@ extends Control
 var _label: Label
 var _tween: Tween
 
+const TEXT_COLOR := Color(1.0, 0.95, 0.82, 1.0)
+const WARN_COLOR := Color(1.0, 0.48, 0.36, 1.0)
+
+## 云端同步失败横幅的节流：同一会话内 30s 只提示一次，避免自动存档连环失败刷屏
+const SYNC_FAIL_TOAST_INTERVAL_MS := 30000
+var _last_sync_fail_toast_ms: int = 0
+## 实际展示过的同步失败横幅次数（探针/诊断用）
+var sync_fail_toasts: int = 0
+
 func _ready() -> void:
 	# 常驻通知层：全屏覆盖、鼠标穿透（不拦截交互）、置于最上层
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -28,17 +37,38 @@ func _ready() -> void:
 	_label.offset_top = 18
 	_label.offset_bottom = 72
 	_label.add_theme_font_size_override("font_size", 24)
-	_label.add_theme_color_override("font_color", Color(1.0, 0.95, 0.82, 1.0))
+	_label.add_theme_color_override("font_color", TEXT_COLOR)
 	_label.modulate.a = 0
 	add_child(_label)
 
 	if UIEventBus:
 		UIEventBus.connect("show_notification", show_notification)
+		UIEventBus.connect("show_warning", show_warning)
+	# 云端同步失败必须让玩家看见：原先该信号全项目无监听者，
+	# 存档只写进本机而 UI 照旧提示「已保存」。
+	if SaveManager and SaveManager.has_signal("save_sync_failed"):
+		SaveManager.save_sync_failed.connect(_on_save_sync_failed)
 
 func show_notification(message: String, duration: float = 2.5) -> void:
+	_display(message, duration, TEXT_COLOR)
+
+func show_warning(message: String, duration: float = 4.0) -> void:
+	_display(message, duration, WARN_COLOR)
+
+## 后台（自动存档/切场景）同步失败：非阻塞横幅 + 节流
+func _on_save_sync_failed(_error: String = "") -> void:
+	var now := Time.get_ticks_msec()
+	if _last_sync_fail_toast_ms != 0 and now - _last_sync_fail_toast_ms < SYNC_FAIL_TOAST_INTERVAL_MS:
+		return
+	_last_sync_fail_toast_ms = now
+	sync_fail_toasts += 1
+	_display("云端同步失败，进度已保存在本机", 4.0, WARN_COLOR)
+
+func _display(message: String, duration: float, color: Color) -> void:
 	if not is_instance_valid(_label):
 		return
 	_label.text = message
+	_label.add_theme_color_override("font_color", color)
 	_label.modulate.a = 1
 
 	if _tween:

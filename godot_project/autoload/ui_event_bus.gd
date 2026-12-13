@@ -9,6 +9,8 @@ signal screen_closed(screen_id: int)
 
 # ============ 通知与可见性 ============
 signal show_notification(message: String)
+## 警告类通知（橙红字色，用于「保存失败」等需要玩家注意的负向反馈）
+signal show_warning(message: String, duration: float)
 signal ui_visibility_changed(visible: bool)
 signal tool_selected(tool_id: String)
 signal tool_used(tool_id: String, target_id: String)

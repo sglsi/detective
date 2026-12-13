@@ -242,7 +242,9 @@ func restore_milestones(milestones: Array) -> void:
 ## phase: 当前阶段枚举值（如 Phase.GARDEN_OBSERVE）转为 int
 ## data: 场景专有数据字典（如 {"clue_ids":["c201","c202"], "phase_name":"garden"}）
 ## slot: 指定存档槽位（0..2）；缺省 -1 表示自动分配（空槽位优先，满则覆盖最旧）。
-func do_save(phase: int, data: Dictionary, slot: int = -1) -> void:
+## 保存进度 — 各场景点保存按钮时调用。返回 SaveManager 的统一状态结果
+## （status/error/synced/queued/text），调用方据此如实提示，不要自己编「已保存」。
+func do_save(phase: int, data: Dictionary, slot: int = -1) -> Dictionary:
 	if slot >= 0:
 		current_slot = slot
 	elif SaveManager:
@@ -253,7 +255,8 @@ func do_save(phase: int, data: Dictionary, slot: int = -1) -> void:
 	scene_state["slot"] = current_slot
 	print("[GameManager.do_save] slot=", current_slot, " phase=", phase, " scene_state=", scene_state)
 	if SaveManager:
-		await SaveManager.save_to_slot(current_slot)
+		return await SaveManager.save_to_slot(current_slot)
+	return {"error": true, "status": "local_failed", "message": "存档系统不可用", "text": "保存失败，请重试"}
 
 ## 加载进度 — 检查是否有恢复的存档状态
 ## 返回 saved Dictionary（包含 phase + scene 专有数据）；无存档返回空字典

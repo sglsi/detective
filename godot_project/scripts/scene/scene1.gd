@@ -526,8 +526,8 @@ func _do_save(slot: int = -1) -> void:
 		else: data["messenger_recorded"] += 1
 	print("[SAVE scene1] phase=", _phase, " data=", data)
 	# 保存不需要选槽位：自动分配（空槽位优先，满则覆盖最旧）
-	await SaveSystem.request_save("scene1", _phase, data, slot)
-	_create_notification("✅ 进度已保存")
+	var res: Dictionary = await SaveSystem.request_save("scene1", _phase, data, slot)
+	SaveManager.notify_result(res)
 
 # ===== 对话（场景一用显式 next 的 _dn 构造器） =====
 func _dn(id, sp, txt, tri, nxt, mood="neutral", diff_filter: int = 0, sd: String = "") -> DialogueNodeResource:
@@ -930,7 +930,7 @@ func _save_and_continue() -> void:
 			var ids: Array = []
 			for c in _watson_obs.get_recorded_clues(): ids.append(c.get("id",""))
 			for c in _messenger_obs.get_recorded_clues(): ids.append(c.get("id",""))
-			await SaveSystem.request_save("scene1", Phase.COMPLETE, {
+			var save_res: Dictionary = await SaveSystem.request_save("scene1", Phase.COMPLETE, {
 				"clue_ids": ids,
 				"stars_observe": _stars_observe,
 				"stars_reason": _stars_reason,
@@ -942,7 +942,7 @@ func _save_and_continue() -> void:
 				"wall_state_watson": _watson_wall_state.duplicate(true),
 				"wall_state_messenger": _messenger_wall_state.duplicate(true),
 			})
-			_create_notification("进度已保存")
+			SaveManager.notify_result(save_res)
 	else: _create_notification("注册后可解锁云端存档")
 	await get_tree().create_timer(2.0).timeout
 	SceneLoader.transition_to("res://scenes/scene2.tscn")
@@ -1259,7 +1259,7 @@ func _accept_case() -> void:
 			var ids: Array = []
 			for c in _watson_obs.get_recorded_clues(): ids.append(c.get("id",""))
 			for c in _messenger_obs.get_recorded_clues(): ids.append(c.get("id",""))
-			await SaveSystem.request_save("scene1", Phase.COMPLETE, {
+			var save_res: Dictionary = await SaveSystem.request_save("scene1", Phase.COMPLETE, {
 				"clue_ids": ids,
 				"stars_observe": _stars_observe,
 				"stars_reason": _stars_reason,
@@ -1271,7 +1271,7 @@ func _accept_case() -> void:
 				"wall_state_watson": _watson_wall_state.duplicate(true),
 				"wall_state_messenger": _messenger_wall_state.duplicate(true),
 			})
-			_create_notification("进度已保存")
+			SaveManager.notify_result(save_res)
 	else: _create_notification("注册后可解锁云端存档")
 	await get_tree().create_timer(1.0).timeout
 	SceneLoader.transition_to("res://scenes/scene2.tscn")

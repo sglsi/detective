@@ -79,8 +79,8 @@ func _on_btn_pressed(action: String) -> void:
 			if sc and sc.has_method("_do_save"):
 				sc._do_save()
 			else:
-				SaveManager.save_game()
-				UIManager.show_notification("游戏已保存")
+				var save_res: Dictionary = await SaveManager.save_game()
+				SaveManager.notify_result(save_res)
 		"load":
 			var sc = get_tree().current_scene
 			if sc and sc.has_method("_do_load"):

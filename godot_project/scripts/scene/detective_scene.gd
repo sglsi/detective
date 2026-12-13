@@ -992,10 +992,9 @@ func _do_save(slot: int = -1) -> void:
 	data["clue_ids"] = ids
 	print("[SAVE " + scene_id() + "] _phase=", _phase, " data=", data)
 	# 保存不需要选槽位：自动分配（空槽位优先，满则覆盖最旧），滚动保留最近 3 次存档
-	await SaveSystem.request_save(scene_id(), _phase, data, slot)
-	# 保存成功提示用本地时间（get_datetime_string_from_system 默认即本地时区），
-	# 修复此前用 UTC 时间戳直接格式化导致「存档时间与现实差好几个小时」。
-	_ui.show_notification("✅ 进度已保存 " + Time.get_datetime_string_from_system().replace("T", " "))
+	var res: Dictionary = await SaveSystem.request_save(scene_id(), _phase, data, slot)
+	# 按真实结果提示（成功时附本地时间）：云端失败/离线入队必须让玩家看出来
+	SaveManager.notify_result(res, true)
 
 func _do_load() -> void:
 	if not SaveManager:

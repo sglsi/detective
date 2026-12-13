@@ -643,8 +643,8 @@ func _go_to_next_scene_continue(route: String = "A") -> void:
 func _do_save(slot: int = -1) -> void:
 	var ids := ClueSystem.get_collected_ids(clue_source()) if ClueSystem else []
 	print("[SAVE scene4] _phase=", _phase, " ids=", ids)
-	await SaveSystem.request_save("scene4", _phase, {"clue_ids": ids}, slot)
-	_ui.show_notification("✅ 进度已保存")
+	var save_res: Dictionary = await SaveSystem.request_save("scene4", _phase, {"clue_ids": ids}, slot)
+	SaveManager.notify_result(save_res)
 
 func _restore_saved_state() -> bool:
 	var ss = SaveSystem.take_save_state("scene4")
