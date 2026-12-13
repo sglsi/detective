@@ -24,12 +24,15 @@ var started := false
 var failures: Array[String] = []
 
 
-func _process(_delta: float) -> bool:
-	if started:
-		return false
-	started = true
+# 驱动方式用 _initialize + call_deferred，而不是 _process 里 await：
+# SceneTree._process 内 await 会挂起后不恢复（存读档路径一旦出现真正的异步等待
+# ——例如离线存档前的连通性重探——整个测试会静默中断）。
+func _initialize() -> void:
+	call_deferred("_run")
+
+
+func _run() -> void:
 	await run_test()
-	return false
 
 
 # ---------- 测试主流程 ----------

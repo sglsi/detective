@@ -26,11 +26,28 @@ var max_retries: int = 2
 ## 是否在线（自动检测）
 var is_online: bool = false
 
+## 离线态周期重探间隔（秒）。只在 is_online == false 时探测：在线时一次也不发。
+const DEFAULT_PROBE_INTERVAL: float = 30.0
+var probe_interval: float = DEFAULT_PROBE_INTERVAL
+
+## 重探失败日志节流（秒）：离线是常态，不能每次探测都打一行日志
+const PROBE_FAIL_LOG_INTERVAL: int = 60
+var _last_probe_fail_log: int = 0
+
+var _probe_timer: Timer = null
+var _probing: bool = false
+
 ## Web 预览环境：追加到每个请求路径之后的沙箱查询串（如 ?x-cs-sandbox-port=3000）
 var url_suffix: String = ""
 
-## 离线时缓存的请求队列
+## 离线时缓存的请求队列（同时落盘到 PENDING_QUEUE_PATH，刷新/重启不丢）
 var pending_requests: Array[Dictionary] = []
+
+## 待传队列落盘文件。原先纯内存，Web 端刷新即丢 → 离线期间的存档永远补不上。
+const PENDING_QUEUE_PATH: String = "user://pending_requests.json"
+
+## 队列上限：超出丢最旧一条（防止损坏/长期离线堆积成巨型 JSON）
+const PENDING_MAX: int = 50
 
 ## 当前认证 token（JWT）
 var auth_token: String = ""
@@ -60,6 +77,73 @@ func _ready() -> void:
 	# 启动即备好稳定游客身份：任何请求（含存档同步）都要带上它，
 	# 否则服务端无从判断这份存档属于谁（换 id = 换存档空间）。
 	ensure_guest_identity()
+	# 先把上次会话没补传成功的请求捞回来（落盘队列），再开周期重探。
+	load_pending_queue()
+	_start_probe_timer()
+
+## 周期重探：只在离线态发起，每 probe_interval 秒一次。
+## 在线态一次都不探测（正常请求本身就能反映连通性，无需额外流量）。
+func _start_probe_timer() -> void:
+	if _probe_timer != null:
+		return
+	_probe_timer = Timer.new()
+	_probe_timer.name = "ConnectivityProbeTimer"
+	_probe_timer.wait_time = probe_interval
+	_probe_timer.one_shot = false
+	_probe_timer.autostart = true
+	add_child(_probe_timer)
+	_probe_timer.timeout.connect(_on_probe_tick)
+
+func set_probe_interval(seconds: float) -> void:
+	probe_interval = maxf(seconds, 0.5)
+	if _probe_timer != null:
+		# start() 而不是只改 wait_time：运行中的 Timer 改等待时间不一定立刻生效
+		_probe_timer.start(probe_interval)
+
+func _on_probe_tick() -> void:
+	if is_online:
+		return
+	if _probing:
+		return
+	var ok: bool = await probe_now()
+	if not ok:
+		_log_probe_failure()
+
+## 重探失败日志节流：离线是常态，60 秒内只打一次，避免刷屏淹没有用日志
+func _log_probe_failure() -> void:
+	var now := int(Time.get_unix_time_from_system())
+	if now - _last_probe_fail_log < PROBE_FAIL_LOG_INTERVAL:
+		return
+	_last_probe_fail_log = now
+	print("[APIManager] 连通性重探失败，仍处离线（待传队列 ", pending_requests.size(), " 条）")
+
+## 立即探测一次连通性并返回探测后的状态。
+## 存档等写操作在离线态下先调用它：后端可能已经恢复，而 is_online 还停在上一次探测的结果上。
+func probe_now() -> bool:
+	if _probing:
+		return is_online
+	_probing = true
+	if OS.has_feature("web"):
+		var res = await _web_request(
+			HTTPClient.METHOD_GET,
+			_base() + "/api/health" + url_suffix,
+			PackedStringArray(["Accept: application/json"]),
+			""
+		)
+		var code = res.get("status", res.get("code", 0))
+		_set_online_status(int(code) == 200, null)
+	else:
+		var http := HTTPRequest.new()
+		add_child(http)
+		http.timeout = 3.0
+		var err := http.request(base_url + "/api/health" + url_suffix)
+		if err != OK:
+			_set_online_status(false, http)
+		else:
+			var r = await http.request_completed
+			_set_online_status(int(r[1]) == 200, http)
+	_probing = false
+	return is_online
 
 ## 计算本次请求实际使用的基地址。
 ## Web 导出下：统一走同源相对地址 ""（由 serve_web.py / proxy_server.py
@@ -631,22 +715,91 @@ func get_current_user() -> Dictionary:
 
 # ============ 离线队列 ============
 
-## 将请求加入离线队列
+## 将请求加入离线队列（立即落盘）
 func _queue_request(request_type: String, data: Dictionary) -> void:
 	pending_requests.append({
 		"type": request_type,
 		"data": data,
 		"timestamp": Time.get_unix_time_from_system(),
 	})
+	_normalize_queue()
+	_save_pending_queue()
 	print("[APIManager] 请求已加入离线队列 (", request_type, "), 队列长度: ", pending_requests.size())
 
-## 刷新离线队列（网络恢复后自动调用）
+## 队列规整：同一 slot 的 upload_save 只留最后一条；超出上限丢最旧一条。
+func _normalize_queue() -> void:
+	if pending_requests.is_empty():
+		return
+	var seen := {}
+	var kept: Array[Dictionary] = []
+	for i in range(pending_requests.size() - 1, -1, -1):
+		var req: Dictionary = pending_requests[i]
+		var key := _queue_dedupe_key(req)
+		if key != "":
+			if seen.has(key):
+				print("[APIManager] 离线队列去重：丢弃被覆盖的旧请求 ", key)
+				continue
+			seen[key] = true
+		kept.append(req)
+	kept.reverse()
+	pending_requests = kept
+	while pending_requests.size() > PENDING_MAX:
+		var dropped: Dictionary = pending_requests.pop_front()
+		push_warning("[APIManager] 离线队列超过上限 %d，已丢弃最旧请求: %s"
+			% [PENDING_MAX, str(dropped.get("type", "?"))])
+
+## 去重键：同一 upload_save + 同一 slot 只保留最后一次（否则补传旧档会把新档盖回去）。
+## 其他类型返回空串表示不参与去重。
+func _queue_dedupe_key(req: Dictionary) -> String:
+	if str(req.get("type", "")) != "upload_save":
+		return ""
+	var d = req.get("data", {})
+	if not d is Dictionary:
+		return ""
+	return "upload_save:slot_" + str(int(d.get("slot", 0)))
+
+## 队列落盘：每次入队/出队都写，Web 端刷新/重启后仍能补传
+func _save_pending_queue() -> void:
+	var f := FileAccess.open(PENDING_QUEUE_PATH, FileAccess.WRITE)
+	if f == null:
+		push_warning("[APIManager] 离线队列写盘失败: " + PENDING_QUEUE_PATH)
+		return
+	f.store_string(JSON.stringify(pending_requests, "\t"))
+	f.close()
+
+## 启动加载队列：文件损坏/结构异常一律 WARN 后降级为空队列，不许崩。
+func load_pending_queue() -> void:
+	pending_requests.clear()
+	if not FileAccess.file_exists(PENDING_QUEUE_PATH):
+		return
+	var f := FileAccess.open(PENDING_QUEUE_PATH, FileAccess.READ)
+	if f == null:
+		push_warning("[APIManager] 离线队列文件无法读取，已降级为空队列")
+		return
+	var text := f.get_as_text()
+	f.close()
+	var parser := JSON.new()
+	if parser.parse(text) != OK or not parser.data is Array:
+		push_warning("[APIManager] 离线队列文件损坏，已降级为空队列: " + PENDING_QUEUE_PATH)
+		return
+	var parsed = parser.data
+	var skipped := 0
+	for item in parsed:
+		if item is Dictionary and item.has("type") and item.get("data") is Dictionary:
+			pending_requests.append(item)
+		else:
+			skipped += 1
+	_normalize_queue()
+	print("[APIManager] 已恢复离线队列: ", pending_requests.size(), " 条",
+		"" if skipped == 0 else "（跳过 %d 条异常记录）" % skipped)
+
+## 刷新离线队列（网络恢复后自动调用 / 启动补传）
 func flush_pending() -> void:
 	if pending_requests.is_empty():
 		return
 	
 	var flushed_count = 0
-	var queue_copy = pending_requests.duplicate()
+	var queue_copy: Array[Dictionary] = pending_requests.duplicate()
 	pending_requests.clear()
 	
 	print("[APIManager] 开始刷新离线队列, 共 ", queue_copy.size(), " 条请求")
@@ -684,15 +837,22 @@ func flush_pending() -> void:
 					# 不能把整包当 progress（旧实现传错结构，服务端存到的字段是错的）。
 					var rp = await update_case_progress(cid, req["data"].get("progress", {}))
 					success = not rp.get("error", true)
+			_:
+				print("[APIManager] 离线队列：丢弃未知类型请求 ", str(req.get("type", "")))
+				drop_dirty = true
 
 		if drop_dirty:
+			_save_pending_queue()
 			continue
 		if success:
 			flushed_count += 1
+			# 成功一条立即落盘：中途关闭/崩溃不会把已补传的请求再补一遍
+			_save_pending_queue()
 		else:
-			# 失败的请求重新入队
+			# 失败的留在队列里，等下次连通性恢复再试（顺序保持原样）
 			pending_requests.append(req)
 	
+	_save_pending_queue()
 	print("[APIManager] 离线队列刷新完成: ", flushed_count, "/", queue_copy.size())
 	queue_flushed.emit(flushed_count)
 

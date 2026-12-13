@@ -1091,3 +1091,62 @@ NO other objects, isolated, game asset
 **修复度量**：Web preset（preset.0）`script_export_mode=2`→`1`（纯字节码，Web 无需源码；其余 preset 保持 2）；导出日志 SCRIPT ERROR=0；`--main-pack` 无错；CI 31/1/0。
 
 **浏览器验证手法（playwright + chromium）**：`python3 serve_web.py --directory godot_project/web_build`（8081）→ 脚本开新 context 打开页面 → 断言：canvas 尺寸正确、`[ClueSystem] AUTOLOAD_READY`/`[APIManager] 游客身份就绪` 日志出现、console 无 error、截图像素唯一色 >1 万（灰屏≈1-2 色）。**裸 `python3 -m http.server` 也能跑**（本项目未依赖 COOP/COEP，无 SharedArrayBuffer 需求，webrelease 模板单线程）。
+
+## 存档结构性修复 P1（2026-12-13）
+
+止血（结果可见）之后修的四项结构性问题。核心事实：**本地槽位文件是权威，云端是镜像；离线期间的请求必须活过刷新**。
+
+### 1. 连通性周期重探（`api_manager.gd`）
+- `DEFAULT_PROBE_INTERVAL=30s` + `probe_interval` 变量 + `set_probe_interval()`；`_ready` 里 `_start_probe_timer()`（Timer，autostart）。
+- `_on_probe_tick()` **只在 `is_online == false` 时探测**（在线一次都不发，实测 40s 内 `/api/health` 仅启动那 1 次）。
+- `probe_now() -> bool`：web 走 `_web_request`、桌面走 `HTTPRequest(timeout=3)`，完成后 `_set_online_status()` → 复用既有 `connectivity_changed` 广播 → 自动触发 `GameManager._sync_cloud_save`、`SaveManager._on_connectivity_changed`（先 `flush_pending` 再 `sync_from_server(true)`）。
+- 重探失败日志 `PROBE_FAIL_LOG_INTERVAL=60s` 节流（离线是常态，别刷屏）。
+- **存档前重探**：`save_to_slot()` 在 `_save_to_server()` 前 `if not APIManager.is_online: await APIManager.probe_now()`。
+- **坑**：运行中的 `Timer` 只改 `wait_time` 不一定生效（改了 10s 内一次 tick 都没有）→ `set_probe_interval()` 必须 `_probe_timer.start(probe_interval)`。
+
+### 2. 待传队列落盘（`api_manager.gd`）
+- `PENDING_QUEUE_PATH = user://pending_requests.json`、`PENDING_MAX = 50`；`_queue_request` 入队后 `_normalize_queue()` + `_save_pending_queue()`；`flush_pending()` 每条成功后立即落盘。
+- `load_pending_queue()`（`_ready` 调用）：用 `JSON.new().parse()`（**不要 `JSON.parse_string`，损坏文件会往控制台喷 ERROR**），损坏/非数组 → WARN + 空队列；逐条校验 `type` + `data is Dictionary`。
+- 去重键 = `upload_save:slot_N`，从后往前遍历保留最后一条（补传旧档会把新档盖回去）；超过 50 丢最旧并 `push_warning`。
+- 加载后同样跑一次 `_normalize_queue()`（文件可能来自旧版本/被手改）。
+- 未知 type 在 flush 时按脏数据丢弃，避免死循环。
+
+### 3. 写槽前备份（`save_manager.gd`）
+- `slot_backup_path(N)` = `slot_N.bak.json`（同 namespace 目录，只留最近 1 份）。
+- `_write_slot_file()` 覆盖前 `_backup_slot_file()`：**仅在主档合法（可解析且 `case_id` 非空）时** `DirAccess.copy_absolute` 复制过去 ⇒ 主档本来就是坏档时不会把好备份冲掉，主档写失败时备份内容不变。
+- 读取统一经 `_read_slot_payload()`：主档有效用主档，否则回退 `.bak`（`get_slot_meta` / `load_slot` / `_load_slot_file` 都走它）。
+- `_load_slot_file()` 命中备份时把备份写回主档自愈，并 `_notify_backup_recovery()`：`last_backup_restore_message = "已从备份恢复（槽位 N）"`（1-based 展示）+ `slot_recovered_from_backup` 信号 + `UIManager.show_notification`。
+- `clear_slot()` 同时删主档与 `.bak`（否则清空后读档又"复活"）。
+
+### 4. 云端权威覆盖（`save_manager.gd`）
+- `sync_from_server()` = 重入保护壳 + `_sync_body()`；**必须挡重入**——force 路径里的 `probe_now()` 翻 online 会触发 `connectivity_changed` → 再进本函数，两轮同步并行会把"谁权威"搅乱（实测出现过云端较新的档被本地旧档反向覆盖）。
+- 冲突规则（逐槽位比存档内 `timestamp`）：云端更新 → 云端覆盖本地（`_write_slot_file` 自动把旧本地存 `.bak`）；本地更新 → `_upload_local_slot()` 上传；相同 → 不动；云端无档 + 本地有档 → 自动上传。
+- `_upload_local_slot()`：离线失败 → `_queue_request`；在线但服务端拒绝 → 只 `save_sync_failed.emit`（重试无意义，别污染队列）。
+- `_on_auth_changed(LOGGED_IN)` → `await sync_from_server(true)`，**不再** `has_local_save()` 前置（否则"本地空、云端有"的换设备场景不同步）；`_sync_from_server_deferred()` 只要求 `has_identity()`，离线由 `sync_from_server` 自己判。
+- `_on_connectivity_changed(true)`：**先 `await flush_pending()` 再 `sync_from_server(true)`**（顺序反了会用云端旧档盖掉刚存的进度）。
+
+### 兼容性影响
+- `p5_save_load_test.gd` 驱动从 `SceneTree._process` 内 await 改为 `_initialize` + `call_deferred`：**`_process` 里 await 一旦真正挂起就不会恢复**（离线存档前新增的重探让 `save_game()` 真的有异步等待了 → 测试静默中断、CI 判失败）。其余断言一字未改。
+- 队列/备份都是 `user://` 运行时产物，无需迁移；旧版 `pending_requests.json` 不存在时行为不变。
+
+### 探针与跑法
+`tools/t_save_structural_p1.gd`（15 项本地 + 6 项重启 + 7 项云端，**不登记进 `run_ci.sh`**，基线固定 31/1/0）：
+```bash
+G=godot_project/tools/godot/editor_extract/Godot_v4.7.1-stable_linux.x86_64
+# 只读本地逻辑（去重/上限/备份/恢复/损坏队列）
+$G --headless --path godot_project --script res://tools/t_save_structural_p1.gd -- --mode=local
+# 离线入队落盘（3100 不启动）
+$G ... -- --mode=phase1
+# 重启恢复 + 周期重探 + 补传：先起 Godot，6s 后再起隔离后端
+$G ... -- --mode=restart &  sleep 6 && (cd backend && SQLITE_PATH=/tmp/x.db STORAGE_MODE=local PORT=3100 node src/server.js &)
+# 云端权威（3100 已起，云端预置较新档）
+$G ... -- --mode=cloud
+```
+**跑 CI 必须带 `GODOT_BIN`**：`scripts/run_ci.sh` 用 `${GODOT_BIN:-godot}`，沙箱 PATH 里没有 `godot` → 不带就整片报 `failed to run command 'godot'`（27 项假失败）。
+```bash
+GODOT_BIN=/workspace/projects/godot_project/tools/godot/editor_extract/Godot_v4.7.1-stable_linux.x86_64 bash scripts/run_ci.sh
+```
+CI 开头会 `pkill -f src/server.js` 杀掉预览后端 → 跑完必须重启 `cd backend && PORT=3000 … node src/server.js`，并验证 3000/5000 双通。
+
+**实测结论（2026-12-13）**：local 15/15、phase1 4/4、restart 6/6（后端 6s 拉起，9s 内自动转在线并补传、隔离库出现该档）、cloud 7/7（云端较新覆盖本地且旧本地进 `.bak`、本地较新自动上传）；`t_save_status_feedback` 27/27、`t_no_case_save_guard` 9/9、全量 CI 31/1/0；重导 pck（`index.pck` 159,013,308 B）+ 重打 index.html 两处补丁；playwright 打开 8081 无 pageerror/console error，40s 内 `/api/health` 仅 1 次（在线不重探）。
+

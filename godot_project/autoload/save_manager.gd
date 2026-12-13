@@ -13,6 +13,7 @@ extends Node
 signal game_saved(save_id: String, timestamp: int)
 signal game_loaded(save_id: String, case_id: String)
 signal save_sync_failed(error: String)
+signal slot_recovered_from_backup(slot: int)
 signal no_save_found
 
 # ============ 存档结果状态 ============
@@ -32,6 +33,9 @@ var last_save_timestamp: int = 0
 var last_save_id: String = ""
 var last_save_slot: int = 0
 
+## 最近一次「从备份恢复」的提示文案（探针断言 / UI 复用的唯一真相源）
+var last_backup_restore_message: String = ""
+
 # ============ 多槽位存档 ============
 # 3 个本地槽位，按登录用户隔离，存于 user://saves/<用户>/slot_0.json .. slot_2.json。
 # 各用户的存档相互独立：用户 A 登录看不到用户 B 的存档。
@@ -44,6 +48,7 @@ const SLOT_FILE_PREFIX: String = "slot_"
 ## 云端同步的节流窗口（秒）：短时间内重复触发（打开多个面板）只请求一次
 const SYNC_THROTTLE_SEC: int = 10
 var _last_sync_time: int = 0
+var _syncing: bool = false
 
 ## 文件名安全化：仅保留字母/数字/下划线/连字符，其余替换为下划线
 func _sanitize_dir_name(raw: String) -> String:
@@ -73,6 +78,48 @@ func _user_save_subdir() -> String:
 func slot_path(slot: int) -> String:
 	return SLOT_DIR + _user_namespace() + "/" + SLOT_FILE_PREFIX + str(slot) + ".json"
 
+## 槽位 N 的备份文件路径：写入主档前把上一份合法档留在这里，主档损坏时可回退。
+## 只保留最近 1 份（每次写入覆盖），不累积。
+func slot_backup_path(slot: int) -> String:
+	return SLOT_DIR + _user_namespace() + "/" + SLOT_FILE_PREFIX + str(slot) + ".bak.json"
+
+## 读取任意存档文件的 JSON（文件缺失/无法打开/不可解析一律返回 {}）。
+## 用 JSON.new().parse() 而不是 JSON.parse_string()：后者解析失败会往控制台喷 ERROR，
+## 而"主档损坏、回退备份"是本功能预期会遇到的情况，不该污染日志。
+func _read_slot_json(path: String) -> Dictionary:
+	if not FileAccess.file_exists(path):
+		return {}
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return {}
+	var text := f.get_as_text()
+	f.close()
+	var parser := JSON.new()
+	if parser.parse(text) != OK:
+		return {}
+	var json = parser.data
+	if not json is Dictionary:
+		return {}
+	return json
+
+## 是否是「可用的存档内容」：能解析且 case_id 非空。
+## 空 case_id 是历史缺陷产物（未进案件时被自动存档覆盖），既不能读也不能用来覆盖备份。
+func _is_valid_payload(d: Dictionary) -> bool:
+	if d.is_empty():
+		return false
+	return not str(d.get("case_id", "")).strip_edges().is_empty()
+
+## 读取某槽位的有效存档内容：主档优先，主档缺失/损坏/空 case_id 时回退 .bak。
+## 返回 {} 表示两个文件都不可用。
+func _read_slot_payload(slot: int) -> Dictionary:
+	var main := _read_slot_json(slot_path(slot))
+	if _is_valid_payload(main):
+		return main
+	var bak := _read_slot_json(slot_backup_path(slot))
+	if _is_valid_payload(bak):
+		return bak
+	return {}
+
 ## 是否存在任意槽位存档（用于「继续游戏」可用性）
 func has_any_save() -> bool:
 	for i in SLOT_COUNT:
@@ -81,19 +128,10 @@ func has_any_save() -> bool:
 	return false
 
 ## 读取单个槽位的摘要信息（不加载完整进度，仅用于列表展示）
+## 主档不可用时回退备份：玩家在列表里仍能看到可读的那份存档。
 func get_slot_meta(slot: int) -> Dictionary:
-	var path = slot_path(slot)
-	if not FileAccess.file_exists(path):
-		return {"slot": slot, "exists": false, "timestamp": 0, "scene_id": "", "case_id": "", "difficulty": 0, "label": ""}
-	var file = FileAccess.open(path, FileAccess.READ)
-	var text = file.get_as_text()
-	file.close()
-	var json = JSON.parse_string(text)
-	if not json:
-		return {"slot": slot, "exists": false, "timestamp": 0, "scene_id": "", "case_id": "", "difficulty": 0, "label": ""}
-	# 空 case_id 的档是历史缺陷产物（未进案件时被自动存档覆盖）：视为不存在，
-	# 否则「继续游戏」会load到空进度，且会挡住云端权威副本回填。
-	if str(json.get("case_id", "")).strip_edges().is_empty():
+	var json := _read_slot_payload(slot)
+	if json.is_empty():
 		return {"slot": slot, "exists": false, "timestamp": 0, "scene_id": "", "case_id": "", "difficulty": 0, "label": ""}
 	return {
 		"slot": slot,
@@ -137,11 +175,11 @@ func pick_auto_slot() -> int:
 			oldest_slot = i
 	return oldest_slot
 
-## 删除指定槽位存档
+## 删除指定槽位存档（备份一并删除：否则清空后读档会从备份回退，看起来像删不掉）
 func clear_slot(slot: int) -> void:
-	var path = slot_path(slot)
-	if FileAccess.file_exists(path):
-		DirAccess.remove_absolute(path)
+	for path in [slot_path(slot), slot_backup_path(slot)]:
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(path)
 
 # ============ 生命周期 ============
 
@@ -162,22 +200,26 @@ func _ready() -> void:
 func _sync_from_server_deferred() -> void:
 	# 等一帧再发：此时 autoload 之间的连接与网络探测都已就绪
 	await get_tree().process_frame
-	if APIManager and APIManager.is_online and APIManager.has_identity():
+	if APIManager and APIManager.has_identity():
 		await sync_from_server()
 
 func _on_auth_changed(_old: int, new_state: int) -> void:
-	## 认证状态变化时，考虑迁移本地存档到云端
-	if new_state == AuthManager.AuthState.LOGGED_IN and has_local_save():
-		print("[SaveManager] 检测到本地存档，提示用户是否迁移到云端")
-		# TODO: 弹出对话框询问用户是否迁移
-		# 登录后云端与本地是同一个存档空间（新账号除外），直接同步一次
-		await sync_from_server(true)
+	if new_state != AuthManager.AuthState.LOGGED_IN:
+		return
+	# 登录成功即强制裁决一次云端/本地谁权威：不依赖 is_online 缓存值，
+	# sync_from_server(true) 会先真正探测再比较时间戳（云端新则覆盖本地、本地新则上传）。
+	# await 只让出帧，不阻塞登录流程的 UI。
+	await sync_from_server(true)
 
 func _on_connectivity_changed(online: bool) -> void:
-	if online and APIManager.get_pending_count() > 0:
+	if not online:
+		return
+	# 先按原顺序补传队列（本地 → 云端），再裁决云端是否覆盖本地：
+	# 顺序反了会把刚存的进度用云端旧档盖掉。
+	if APIManager.get_pending_count() > 0:
 		print("[SaveManager] 网络恢复，尝试同步待处理存档")
-		APIManager.flush_pending()
-	if online and APIManager.has_identity():
+		await APIManager.flush_pending()
+	if APIManager.has_identity():
 		await sync_from_server(true)
 
 # ============ 存档操作 ============
@@ -221,6 +263,11 @@ func save_to_slot(slot: int) -> Dictionary:
 	#    后端只能回 401「未提供认证令牌」——功能没变好，只多一条控制台红字。
 	if APIManager == null or not APIManager.has_identity():
 		return _status_result(STATUS_CLOUD_FAILED, local_res, "尚无可用身份，云端同步不可用")
+
+	# 离线态先立即重探一次：后端可能已恢复而 is_online 还停在上次探测结果，
+	# 否则本可直传的存档会被塞进队列，还要等下一次连通性变化才补传。
+	if not APIManager.is_online:
+		await APIManager.probe_now()
 
 	var server_res = await _save_to_server()
 	if not server_res.get("error", true):
@@ -317,6 +364,10 @@ func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> 
 	if dir:
 		dir.make_dir_recursive(_user_save_subdir())
 	var path = slot_path(slot)
+	# 覆盖写之前先把上一份**合法**旧档留成 .bak.json：
+	# 主档一旦写成空档/半截内容（12-11 的丢档就是这样），还有一份可回退。
+	# 只备份合法档 → 主档本来就是损坏/空档时不会把好的备份冲掉。
+	_backup_slot_file(slot)
 	var file = FileAccess.open(path, FileAccess.WRITE)
 	if not file:
 		return {"error": true, "message": "无法写入本地存档文件: " + path}
@@ -330,6 +381,17 @@ func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> 
 		game_saved.emit("slot_" + str(slot), last_save_timestamp)
 	last_save_id = "slot_" + str(slot)
 	return {"error": false, "save_id": "slot_" + str(slot), "slot": slot, "timestamp": last_save_timestamp}
+
+## 把当前主档复制为 .bak.json（仅在主档合法时执行，且每次覆盖旧备份 = 只留最近 1 份）。
+## 主档写入失败时不会被调用之后的任何步骤影响，备份内容保持上一份合法档。
+func _backup_slot_file(slot: int) -> void:
+	var src := slot_path(slot)
+	if not _is_valid_payload(_read_slot_json(src)):
+		return
+	var dst := slot_backup_path(slot)
+	var err := DirAccess.copy_absolute(src, dst)
+	if err != OK:
+		push_warning("[SaveManager] 存档备份失败(" + str(err) + "): " + dst)
 
 ## 兼容别名：是否存在任意本地存档
 func has_local_save() -> bool:
@@ -408,13 +470,35 @@ func _restore_slot_from_server(slot: int) -> bool:
 	game_loaded.emit("slot_" + str(slot), save.get("case_id", ""))
 	return true
 
-## 云端 → 本地同步：把云端**较新**的槽位写回本地缓存。
-## 目的：环境重建后本地缓存为空时，读档面板仍能列出并加载云端存档。
-## 只更新缓存文件，不改动当前游戏状态（这是同步，不是读档）。
-## force=true 时无视节流窗口（网络恢复/登录变化等场景需要立即同步）。
+## 云端 ↔ 本地同步（双向，按时间戳裁决谁权威）。
+## 目的：环境重建后本地缓存为空时读档面板仍能列出并加载云端存档；反过来本地更新
+## 而云端落后（或云端压根没有）时把本地推上去，避免本地进度被静默丢弃。
+## 冲突规则（逐槽位比较存档内 timestamp，即"这份进度是什么时候存的"）：
+##   云端更新 → 覆盖本地（覆盖前 _write_slot_file 会把本地旧档存成 .bak）
+##   本地更新 → 上传本地
+##   相同     → 不动
+## force=true 时无视节流窗口、且不信 is_online 缓存（登录后/网络恢复需要立即裁决）。
 func sync_from_server(force: bool = false) -> Dictionary:
-	if not APIManager or not APIManager.is_online or not APIManager.has_identity():
-		return {"error": true, "message": "无网络或无身份"}
+	# 重入保护：force 路径里的 probe_now() 会把 is_online 翻成 true，从而触发
+	# connectivity_changed → _on_connectivity_changed → 再进本函数。不挡住的话
+	# 两轮同步会并行跑（各自拉一次列表再各自上传），把「谁权威」裁决彻底搅乱。
+	if _syncing:
+		return {"error": false, "synced": 0, "uploaded": 0, "skipped": true}
+	_syncing = true
+	var res := await _sync_body(force)
+	_syncing = false
+	return res
+
+func _sync_body(force: bool) -> Dictionary:
+	if not APIManager or not APIManager.has_identity():
+		return {"error": true, "message": "无身份"}
+	if not APIManager.is_online:
+		if not force:
+			return {"error": true, "message": "离线"}
+		# 强制同步前先真正探测一次：后端可能刚恢复，而 is_online 还停在上次探测结果上
+		var ok: bool = await APIManager.probe_now()
+		if not ok:
+			return {"error": true, "message": "离线"}
 
 	var now := int(Time.get_unix_time_from_system())
 	if not force and _last_sync_time > 0 and now - _last_sync_time < SYNC_THROTTLE_SEC:
@@ -426,46 +510,96 @@ func sync_from_server(force: bool = false) -> Dictionary:
 	_last_sync_time = now
 	var saves = res.get("data", {}).get("saves", [])
 	if not saves is Array:
-		return {"error": false, "synced": 0}
+		return {"error": false, "synced": 0, "uploaded": 0}
 
+	var remote_slots := {}
 	var synced := 0
+	var uploaded := 0
 	for s in saves:
 		if not s is Dictionary:
 			continue
 		var slot := int(s.get("slot", -1))
 		if slot < 0 or slot >= SLOT_COUNT:
 			continue
+		remote_slots[slot] = true
 		var remote_ts := int(s.get("timestamp", 0))
 		var local_meta := get_slot_meta(slot)
-		if local_meta.get("exists", false) and int(local_meta.get("timestamp", 0)) >= remote_ts:
-			continue    # 本地已是最新，保留本地
+		if local_meta.get("exists", false):
+			var local_ts := int(local_meta.get("timestamp", 0))
+			if remote_ts <= local_ts:
+				# 本地不旧于云端：保留本地；本地更新时把本地推上去
+				if remote_ts < local_ts and await _upload_local_slot(slot):
+					uploaded += 1
+				continue
 		var save := await _fetch_slot_from_server(slot)
 		if save.is_empty():
 			continue
 		_write_slot_file(slot, save, false)
 		synced += 1
+
+	# 云端没有、本地有：自动上传本地，不让本地进度在换设备/清缓存后凭空消失
+	for i in SLOT_COUNT:
+		if remote_slots.has(i):
+			continue
+		if not get_slot_meta(i).get("exists", false):
+			continue
+		if await _upload_local_slot(i):
+			uploaded += 1
+
 	if synced > 0:
 		print("[SaveManager] 云端存档已同步到本地缓存: ", synced, " 个槽位")
-	return {"error": false, "synced": synced}
+	if uploaded > 0:
+		print("[SaveManager] 本地存档已上传云端: ", uploaded, " 个槽位")
+	return {"error": false, "synced": synced, "uploaded": uploaded}
+
+## 把本地槽位内容推上云端（本地权威的方向）。
+## 离线 → 入队等补传；在线但服务端拒绝 → 只提示不排队（重试无意义且会污染队列）。
+func _upload_local_slot(slot: int) -> bool:
+	var payload := _read_slot_payload(slot)
+	if not _is_valid_payload(payload):
+		return false
+	payload["slot"] = slot
+	var res = await APIManager.upload_save(payload)
+	if not res.get("error", true):
+		print("[SaveManager] 本地存档已上传云端 (槽位 ", slot, ")")
+		return true
+	var msg := str(res.get("message", "存档上传失败"))
+	if not APIManager.is_online:
+		APIManager._queue_request("upload_save", payload)
+	else:
+		save_sync_failed.emit(msg)
+	return false
 
 func _load_slot_file(slot: int) -> bool:
-	var path = slot_path(slot)
-	if not FileAccess.file_exists(path):
+	var json := _read_slot_json(slot_path(slot))
+	var recovered := false
+	if not _is_valid_payload(json):
+		# 主档缺失/损坏/空 case_id：回退备份，并把备份写回主档自愈
+		var bak := _read_slot_json(slot_backup_path(slot))
+		if _is_valid_payload(bak):
+			json = bak
+			recovered = true
+	if not _is_valid_payload(json):
 		no_save_found.emit()
 		return false
 
-	var file = FileAccess.open(path, FileAccess.READ)
-	var text = file.get_as_text()
-	file.close()
+	if recovered:
+		# 写入时主档不合法 → 不会用坏的它覆盖 .bak，备份仍完好
+		_write_slot_file(slot, json, false)
+		_notify_backup_recovery(slot)
 
-	var json = JSON.parse_string(text)
-	if json:
-		_restore_from_dict(json)
-		SystemEventBus.emit_signal("game_loaded")
-		game_loaded.emit("slot_" + str(slot), json.get("case_id", ""))
-		return true
+	_restore_from_dict(json)
+	SystemEventBus.emit_signal("game_loaded")
+	game_loaded.emit("slot_" + str(slot), json.get("case_id", ""))
+	return true
 
-	return false
+## 「已从备份恢复」提示：主档损坏属于玩家必须知情的事，统一文案 + 信号（探针断言用）
+func _notify_backup_recovery(slot: int) -> void:
+	last_backup_restore_message = "已从备份恢复（槽位 %d）" % (slot + 1)
+	print("[SaveManager] ", last_backup_restore_message)
+	slot_recovered_from_backup.emit(slot)
+	if UIManager:
+		UIManager.show_notification(last_backup_restore_message)
 
 func _load_from_server() -> bool:
 	if not APIManager or not APIManager.is_online:
