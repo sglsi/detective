@@ -222,6 +222,10 @@
   $GODOT --headless --path godot_project --script res://tools/t_deploy_web_build.gd
   ```
   注意端口别选 5060/5061（Chromium 视为 unsafe port，playwright 直接 `ERR_UNSAFE_PORT`）。
+- **DEMO 备份**：`backend/data/backups/web_prototype_20261214/`（7-21 纯网页 DEMO 的完整副本，120 文件 / 41,402,868 B / `index.html` sha256 `6e5b9ef8…f6b944`，详见目录内 `BACKUP_INFO.md`；原 `web_prototype/` 未删未改）。
+- **开发预览域名 = 本沙箱 5000**（2026-12-14 实测）：`https://<project>.dev.coze.site` 经 CDN 直连本容器 5000 端口的 preview/deploy 服务，加一个临时文件到 `godot_project/web_build/` 立即可从域名取到 → **「部署到开发预览域名」= 在本容器执行 `scripts/coze-deploy-run.sh`**，与 git 快照无关（`godot_project/web_build/` 整个目录在 `.gitignore` 里，git 流程根本不含产物）。
+- **域名返回的 index.html 是 7,468 B，本地文件是 7,104 B**：平台网关会往 `<head>` 注入 3 个 `lf-cdn.coze.cn` bridge 脚本（共 364 B）。校验线上产物是否为本地产物时，先剥掉这三行再比 sha256（本地产物 `03f33622…02b952`）。
+- **`curl -I` 对静态大文件返回 `Content-Length: 0`**：那是 CDN 对 HEAD 的处理，不是 proxy 的问题；本机 5000 的 HEAD 正确，域名上要用 GET 看（`index.pck` GET 实测 159,013,308 B，sha256 与本地一致）。
 
 ## 存档持久化（云端存档，2026-10-26）
 
