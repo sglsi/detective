@@ -195,12 +195,12 @@
 
 ## 预览链路
 
-- **判定依据**：项目核心可交互界面是 `web_prototype/index.html`（纯静态 HTML 游戏页面），需通过 Web 浏览器访问，属于 Web 预览型项目
-- **预览入口**：`scripts/coze-preview-build.sh`（安装后端依赖）+ `scripts/coze-preview-run.sh`（启动后端 API + 在 5000 端口服务 web_prototype）
+- **判定依据**：项目核心可交互界面是 Godot Web 导出产物 `godot_project/web_build/index.html`（完整游戏 + 存档），需通过 Web 浏览器访问，属于 Web 预览型项目
+- **预览入口**：`scripts/coze-preview-build.sh`（安装后端依赖）+ `scripts/coze-preview-run.sh`（启动后端 API 3000 + 在 5000 端口用 `proxy_server.py` 服务 `godot_project/web_build`）
+- **预览与正式一致（2026-12-14）**：两个 run 脚本的静态目录、代理、后端启动方式现已完全相同，唯一差异是日志路径；`web_prototype/` 只是 7-21 的静态教学关原型，不参与预览/部署
 - **根 .coze 映射**：技术项目根目录与工作区根目录重合（`path = "."`），根 `.coze` 同时承担子项目 `.coze` 职责
 - **注意事项**：
-  - 预览服务同时运行后端 API（端口 3000）和 Web 原型（端口 5000）
-  - 后端依赖 Supabase，部署环境需配置 `.env`
+  - 预览服务同时运行后端 API（端口 3000）和 Web 产物（端口 5000）；`/api/*` 由 proxy 反代，`/kb/*` 走外部化知识库路由
   - 预览脚本具备幂等性，重复执行会先清理 5000 端口残留进程
 
 ## 部署配置
@@ -208,8 +208,20 @@
 - **deploy.profile**：`kind = "service"`, `flavor = "web"`
 - **部署入口**：`scripts/coze-deploy-build.sh` + `scripts/coze-deploy-run.sh`
 - **运行时**：`nodejs-24`, `python-3.12`
-- **服务端口**：5000（Web 原型）+ 3000（后端 API）
+- **服务端口**：5000（静态入口）+ 3000（后端 API）
 - **对外静态服务必须用 `proxy_server.py`**：裸 `python3 -m http.server` 不代理 `/api/*` → 前端注册/登录/游客会话全部 404（2026-10-26 修正 coze-deploy-run.sh）
+- **正式域名的静态目录 = `godot_project/web_build`（2026-12-14 修正）**：此前 `coze-deploy-run.sh` 指向 `web_prototype`，那是 7-21 的纯静态教学关原型（只调 `/api/auth/*`，无 `/api/saves`）→ 正式域名**完全没有存档功能**。现已与预览一致服务 Godot Web 导出产物；`web_prototype/` 仅保留为原型参考，不参与部署。
+- **部署产物校验**：`coze-deploy-build.sh` 会检查 `web_build/{index.html,index.js,index.wasm,index.pck}`，缺失直接构建失败——`index.pck`/`index.wasm` 在 `.gitignore` 里，若部署快照丢了大文件，原先表现为白屏且无任何报错线索。
+- **`proxy_server.py` 反代必须带 `Content-Length`（2026-12-14）**：缺失时响应退化为 EOF 定界，Godot 原生 HTTPClient 解析不出 body（报「响应解析失败」），浏览器 fetch 只是侥幸能用。
+- **入口重定向用 pck 版本戳**：`_BUILD_STAMP_RE` 现已同时匹配 `"mainPack":"index.pck?v=…"` 与导出模板的 `'mainPack': 'index.pck?v=…'`，`/`、`/index.html` 会 302 到 `/index.html?v=<pck版本>`，绕开浏览器缓存的旧入口。
+- **部署改动备份**：`backend/data/backups/deploy_<时间戳>/`（含 `.coze`、三个 coze-*.sh、`proxy_server.py`）。
+- **部署形态冒烟探针**：`godot_project/tools/t_deploy_web_build.gd`（7 断言：经代理 health 探测 → 存档 synced → 清本地 → 从云端读回）。跑法：
+  ```bash
+  (cd backend && PORT=3100 SQLITE_PATH=/tmp/deploy_verify.db STORAGE_MODE=local node src/server.js &)
+  BACKEND_URL=http://127.0.0.1:3100 python3 proxy_server.py --port 5080 --directory godot_project/web_build &
+  $GODOT --headless --path godot_project --script res://tools/t_deploy_web_build.gd
+  ```
+  注意端口别选 5060/5061（Chromium 视为 unsafe port，playwright 直接 `ERR_UNSAFE_PORT`）。
 
 ## 存档持久化（云端存档，2026-10-26）
 

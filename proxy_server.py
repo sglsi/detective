@@ -21,7 +21,7 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 KB_DIR = os.environ.get("KB_DIR") or os.path.join(
     PROJECT_DIR, "godot_project", "data", "knowledge", "kb")
 
-_BUILD_STAMP_RE = re.compile(r'"mainPack":"index\.pck\?v=([^"]+)"')
+_BUILD_STAMP_RE = re.compile(r"mainPack['\"]?\s*:\s*['\"]index\.pck\?v=([^'\"]+)")
 
 
 class ProxyHandler(http.server.SimpleHTTPRequestHandler):
@@ -117,6 +117,7 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
 
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read()
                 self.send_response(resp.status)
                 # 透传 CORS 和 Content-Type
                 for hdr in ["Content-Type", "Access-Control-Allow-Origin",
@@ -125,21 +126,28 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                     val = resp.headers.get(hdr)
                     if val:
                         self.send_header(hdr, val)
+                # 必须显式给 Content-Length：否则响应退化为「连接关闭即结束」的 EOF 定界，
+                # 非浏览器客户端（Godot 原生 HTTPClient 等）解析不出 body，报「响应解析失败」。
+                self.send_header("Content-Length", str(len(body)))
                 # 始终加 CORS 头（兜底）
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
-                self.wfile.write(resp.read())
+                self.wfile.write(body)
         except urllib.error.HTTPError as e:
+            body = e.read()
             self.send_response(e.code)
             self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(e.read())
+            self.wfile.write(body)
         except Exception as e:
+            body = f'{{"error":"后端代理失败: {e}"}}'.encode()
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
             self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(f'{{"error":"后端代理失败: {e}"}}'.encode())
+            self.wfile.write(body)
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")

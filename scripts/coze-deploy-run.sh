@@ -38,6 +38,8 @@ fi
 cd "$PROJECT_DIR"
 echo "[coze-deploy-run] 启动 Web 原型服务 (端口 5000)..."
 
-# 用 proxy_server.py 而非裸 http.server：前端会调用 /api/*（注册/登录/游客会话），
+# 用 proxy_server.py 而非裸 http.server：前端会调用 /api/*（注册/登录/游客会话、云端存档），
 # 裸 http.server 不做代理 → 部署环境所有 API 请求 404。
-exec python3 proxy_server.py --port 5000 --directory web_prototype
+# 目录必须是 godot_project/web_build（Godot 导出产物）：正式域名此前服务 web_prototype，
+# 那是 7-21 的纯静态教学关原型，只调 /api/auth/*，没有 /api/saves → 线上完全没有存档功能。
+exec python3 proxy_server.py --port 5000 --directory godot_project/web_build
