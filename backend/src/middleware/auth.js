@@ -12,9 +12,11 @@
 const jwt = require('jsonwebtoken');
 const { isLocalMode } = require('../db/storage');
 const { getSupabaseAnon } = require('../db/supabase');
+const { getJwtSecret } = require('../config/jwt_secret');
 
 function _secret() {
-  return process.env.JWT_SECRET || process.env.SUPABASE_JWT_SECRET || 'dev_local_secret_change_me_in_production';
+  // 统一解析（local + 非 development 未注入 JWT_SECRET 时抛错；启动期已由 server.js 拦下）
+  return getJwtSecret();
 }
 
 async function authRequired(req, res, next) {

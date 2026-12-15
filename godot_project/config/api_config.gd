@@ -10,23 +10,23 @@ extends Node
 
 # ============ 后端地址 ============
 
-## 开发环境 API 地址（本机后端实际监听 3001；3000 被系统服务占用）
+## 开发环境 API 地址（与后端 server.js 的 PORT 默认值保持一致：3000）
 ## 注意：必须用 127.0.0.1 而非 localhost —— Windows 上 Godot HTTPRequest 把
 ## localhost 解析到 IPv6 ::1，而后端只监听 IPv4 0.0.0.0，会导致编辑器 F5 连通性
 ## 探测失败、is_online 永远 false、登录被短路为"网络不可用"。
-const DEV_BASE_URL: String = "http://127.0.0.1:3001"
+const DEV_BASE_URL: String = "http://127.0.0.1:3000"
 
 ## 生产环境 API 地址（待定）
 const PROD_BASE_URL: String = "https://api.sherlock-game.com"
 
-## Web 预览环境后端端口（本机后端实际监听 3001）
-const WEB_PREVIEW_BACKEND_PORT: String = "3001"
+## Web 预览环境后端端口（与后端 PORT 默认值一致）
+const WEB_PREVIEW_BACKEND_PORT: String = "3000"
 
 ## 从项目设置或环境变量获取后端地址
 static func get_base_url() -> String:
 	# Web 环境一律同源：跨域/绝对地址在沙箱与远程预览下都可能不可达，
 	# 而项目设置里的绝对地址（编辑器用的本机后端端口）在 Web 端并不成立。
-	# 早期 Web 端仍读项目设置 → 知识库去请求 127.0.0.1:3001 → 远端知识库恒不可用。
+	# 早期 Web 端仍读项目设置 → 知识库去请求本机回环地址 → 远端知识库恒不可用。
 	if OS.has_feature("web"):
 		var origin = _get_sandbox_origin()
 		if origin != "":

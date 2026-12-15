@@ -1166,3 +1166,29 @@ CI 开头会 `pkill -f src/server.js` 杀掉预览后端 → 跑完必须重启 
 
 **实测结论（2026-12-13）**：local 15/15、phase1 4/4、restart 6/6（后端 6s 拉起，9s 内自动转在线并补传、隔离库出现该档）、cloud 7/7（云端较新覆盖本地且旧本地进 `.bak`、本地较新自动上传）；`t_save_status_feedback` 27/27、`t_no_case_save_guard` 9/9、全量 CI 31/1/0；重导 pck（`index.pck` 159,013,308 B）+ 重打 index.html 两处补丁；playwright 打开 8081 无 pageerror/console error，40s 内 `/api/health` 仅 1 次（在线不重探）。
 
+
+## 配置外置收口（2026-12-15）
+
+**背景**：只读核查发现服务端与 Web 端已完全外置（仓库内无 Supabase ref/域名/连接串硬编码），但桌面/编辑器链路仍写死 `127.0.0.1:3001`，且 `api_manager.gd` 注释声称的「运行时被 `APIConfig.get_base_url()` 覆盖」从未接线（唯一赋值点在未被引用的 `tools/boot.gd`）。本次修五处。
+
+**改动清单**：
+- `config/api_config.gd`：`DEV_BASE_URL` / `WEB_PREVIEW_BACKEND_PORT` 改 3000（后端实际端口；3001 全仓无人监听，旧注释「3000 被系统服务占用」已过期）。
+- `project.godot`：`application/config/api_base_url` 改 3000；新增 `[knowledge] remote_base="http://127.0.0.1:8081"`（此前只在代码常量里兜底）。
+- `autoload/api_manager.gd`：新增 `_apply_api_config()`，`_ready()` 首行从 `APIConfig.get_base_url()` 取 `base_url`；默认值改 3000 仅作兜底。**Web 端不变**：`_base()` 在 web 恒返回 `""` 走同源，`base_url` 拿到 origin 也不影响请求形态。
+- `tools/boot.gd`：删除那段从未执行的 `base_url`/`url_suffix` 赋值，改注释注明废弃。
+- `scripts/coze-{deploy,preview}-run.sh`：`PORT` 改 `${PORT:-3000}`、`SQLITE_PATH` 改 `${SQLITE_PATH:-…}` 并注明「仅 local 模式生效」、健康检查用 `$PORT`、`BACKEND_URL` 跟随 `PORT`（改端口后代理不再指向 3000）。
+- `backend/src/config/jwt_secret.js`（新增）+ `server.js` 启动闸门：**local 模式 + `NODE_ENV!=development` + 未注入 `JWT_SECRET` → 打印原因后 `exit(1)`**；Supabase 模式只 WARN（验签走 `auth.getUser`，本地密钥不参与）。`db/storage.js` 的 `signJwt` 与 `middleware/auth.js` 的 `_secret()` 统一走它。
+
+**顺带修掉的两个生产级缺陷（探针暴露）**：
+1. **浮点 timestamp 让线上存档必然 500**：`Time.get_unix_time_from_system()` 返回 float（如 `1797300856.8619`），写 `game_saves.timestamp`（`bigint`）被 Postgres 拒绝 → `invalid input syntax for type bigint`，玩家在线上永远「云端同步失败」（本地看着正常）。SQLite 模式同样报 `Provided value cannot be bound to SQLite parameter`。修复：`storage.js` 新增 `toEpochSeconds()`，两处 SQLite upsert + Supabase upsert 落列前取整（payload 里保留原始精度，存档格式不变）。
+2. **`fuser` 不存在的镜像里，run 脚本的「清理 5000 残留」是空操作** → 残留代理占着 5000 让新进程 bind 失败（实测 `OSError: [Errno 98]`）。新增 `scripts/kill_port.sh`（有 `fuser` 用它，否则 `ss` 兜底；显式拒绝 9000），两个 run 脚本改调用它。
+
+**探针**：`tools/t_config_externalized.gd`（10 断言：`base_url == APIConfig.get_base_url()`、端口 3000 且不含 3001、`_base()` 非 Web 等于 `base_url`、Web 下 `_base()==""`、`knowledge/remote_base` 有值且与常量一致），**不登记进 `run_ci.sh`**：
+```bash
+G=godot_project/tools/godot/editor_extract/Godot_v4.7.1-stable_linux.x86_64
+$G --headless --path godot_project --script res://tools/t_config_externalized.gd
+```
+
+**实测（2026-12-15）**：探针 10/10；JWT 三模式（local+production 缺密钥 exit 1 / 注入后正常 / supabase 仅 WARN 正常启动）；脚本变量展开 `PORT→4000` 时后端监听 4000 且 `5090→4000` 经代理 health 200；Web 端（隔离 5080+3100）console/page error 0、`/api`+`/kb` 全同源无 `:3000/:3001/:8081` 绝对地址、canvas 1280×720、注册 201 / 存档 200 / 读回 200；`t_deploy_web_build.gd` 7/7（浮点 timestamp 修复后 synced）；真实 Postgres 浮点 timestamp 存档 200 且落库 `timestamp=1797300856`（整数，探针行已清理，`game_saves` 回到 5 行基线、`auth.users` 3 行）；全量 CI 31/1/0。
+
+**Web 构建已重导**：`index.pck` 159,027,680 B、`index.html` 7,103 B、版本戳 `?v=20261215101227`（两处手工补丁仍必须重打，模板与导出产物都没有）。`/` 与 `/index.html` 由 `proxy_server.py` 302 到带版本戳的地址，`curl` 不加 `-L` 会看到 0 字节。

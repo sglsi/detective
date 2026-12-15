@@ -5,7 +5,7 @@ extends SceneTree
 ##   PORT=3100 SQLITE_PATH=/tmp/deploy_verify.db STORAGE_MODE=local node backend/src/server.js
 ##   BACKEND_URL=http://127.0.0.1:3100 python3 proxy_server.py --port 5061 --directory godot_project/web_build
 
-const PROXY_BASE := "http://127.0.0.1:5061"
+const PROXY_BASE_DEFAULT := "http://127.0.0.1:5061"
 const CASE_ID := "case_deploy_web_build"
 
 var api
@@ -33,7 +33,11 @@ func _run() -> void:
 		quit(1)
 		return
 
-	api.base_url = PROXY_BASE
+	# 代理地址可用 DEPLOY_PROXY_BASE 覆盖，避免端口占用冲突
+	var proxy_base: String = OS.get_environment("DEPLOY_PROXY_BASE")
+	if proxy_base == "":
+		proxy_base = PROXY_BASE_DEFAULT
+	api.base_url = proxy_base
 	api.is_online = false
 	sm.clear_slot(0)
 	api.pending_requests.clear()

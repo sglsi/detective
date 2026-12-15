@@ -85,8 +85,9 @@ func _load_external() -> void:
 ## 无需重导出 pck、无需玩家重下整包；拉取失败一律回落内置基线，功能不受影响。
 
 const KB_REMOTE_PATH := "/kb/"
-## 桌面/编辑器环境下的远端基地址（Web 构建自动使用页面同源 origin）。
-## 可用项目设置 knowledge/remote_base 覆盖；置为空字符串即可彻底关闭远端同步。
+## 桌面/编辑器环境下的远端基地址兜底值（Web 构建自动使用页面同源 origin）。
+## 正式取值来自项目设置 knowledge/remote_base（见 project.godot [knowledge] 段），
+## 可用 override.cfg 覆盖而不改代码；置为空字符串即可彻底关闭远端同步。
 const KB_DEFAULT_REMOTE_BASE := "http://127.0.0.1:8081"
 const KB_TIMEOUT := 12.0
 const KB_CACHE_DIR := "user://kb_cache"

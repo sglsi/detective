@@ -13,9 +13,10 @@ extends Node
 # ============ 配置 ============
 
 ## 后端 API 基地址（生产环境从环境变量/配置文件读取）
-## 默认即 127.0.0.1，避免 Windows 下 localhost→IPv6 解析导致编辑器 F5 连不上后端；
-## 运行时会被 APIConfig.get_base_url() 覆盖（编辑器返回同款 127.0.0.1:3001）。
-var base_url: String = "http://127.0.0.1:3001"
+## 实际值由 _ready() 从 APIConfig.get_base_url() 取（见 _apply_api_config），
+## 不要在别处再写死地址。默认值仅在 APIConfig 缺失时兜底。
+## 默认即 127.0.0.1，避免 Windows 下 localhost→IPv6 解析导致编辑器 F5 连不上后端。
+var base_url: String = "http://127.0.0.1:3000"
 
 ## 请求超时时间（秒）
 var request_timeout: float = 15.0
@@ -38,6 +39,8 @@ var _probe_timer: Timer = null
 var _probing: bool = false
 
 ## Web 预览环境：追加到每个请求路径之后的沙箱查询串（如 ?x-cs-sandbox-port=3000）
+## 当前保持空串：Web 端一律同源相对路径，由 proxy_server.py 负责转发，
+## 平台沙箱不依赖该查询串路由（来源见 APIConfig.get_web_query_suffix）。
 var url_suffix: String = ""
 
 ## 离线时缓存的请求队列（同时落盘到 PENDING_QUEUE_PATH，刷新/重启不丢）
@@ -73,6 +76,7 @@ signal queue_flushed(count: int)
 # ============ 生命周期 ============
 
 func _ready() -> void:
+	_apply_api_config()
 	_check_connectivity()
 	# 启动即备好稳定游客身份：任何请求（含存档同步）都要带上它，
 	# 否则服务端无从判断这份存档属于谁（换 id = 换存档空间）。
@@ -80,6 +84,18 @@ func _ready() -> void:
 	# 先把上次会话没补传成功的请求捞回来（落盘队列），再开周期重探。
 	load_pending_queue()
 	_start_probe_timer()
+
+## 从 APIConfig 取基地址（editor/debug → DEV、release → PROD、Web → 页面 origin）。
+## Web 端这里拿到的虽是绝对 origin，但 _base() 在 Web 下恒返回 ""，
+## 所有请求仍是同源相对路径，不会变成跨域绝对地址。
+func _apply_api_config() -> void:
+	var cfg: Node = get_node_or_null("/root/APIConfig")
+	if cfg == null or not cfg.has_method("get_base_url"):
+		push_warning("[APIManager] APIConfig 不可用，沿用内置默认地址 %s" % base_url)
+		return
+	var configured: String = str(cfg.get_base_url())
+	if configured != "":
+		base_url = configured
 
 ## 周期重探：只在离线态发起，每 probe_interval 秒一次。
 ## 在线态一次都不探测（正常请求本身就能反映连通性，无需额外流量）。

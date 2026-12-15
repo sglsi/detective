@@ -60,6 +60,15 @@ app.use((err, req, res, next) => {
 
 // ===== 启动 =====
 async function startServer() {
+  // 监听前先校验 JWT 密钥：local 模式 + 非 development 且未注入 JWT_SECRET 时拒绝启动，
+  // 而不是静默用仓库里公开的兜底密钥签发 token（任何人都能伪造）。
+  try {
+    require('./config/jwt_secret').getJwtSecret();
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+
   // 监听前先做数据库防丢失加固（失败不中断启动）：
   // 1. 幂等建表 —— 托管库缺 profiles/case_progress 时按迁移 DDL 补齐，
   //    否则注册"成功"但用户数据静默不落库（storage.js 不检查 insert error）。

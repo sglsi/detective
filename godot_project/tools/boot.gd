@@ -167,15 +167,12 @@ func _phase_4_network_init() -> void:
 	current_phase = BootPhase.NETWORK_INIT
 	print("\n[Boot/4] 网络层 — API 管理器初始化")
 	
-	# 4.1 配置 API 基地址
+	# 4.1 基地址：已废弃 —— 由 APIManager._ready() 从 APIConfig 取（见 _apply_api_config）。
+	# 本脚本未被 project.godot 或任何场景引用，原先这里的赋值从未真正执行过，
+	# 不要再把配置写入逻辑放回这里。
 	if APIManager:
-		APIManager.base_url = APIConfig.get_base_url()
-		# Web 预览环境：把沙箱预览查询串（含后端端口 3000）作为后缀追加到每个请求路径之后
-		APIManager.url_suffix = APIConfig.get_web_query_suffix()
 		print("  ✅ API 基地址: %s" % APIManager.base_url)
-		if APIManager.url_suffix != "":
-			print("  ✅ Web 查询后缀: %s" % APIManager.url_suffix)
-		
+
 		# 4.2 配置超时与重试
 		APIManager.request_timeout = APIConfig.REQUEST_TIMEOUT
 		APIManager.max_retries = APIConfig.MAX_RETRIES

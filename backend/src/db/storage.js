@@ -49,8 +49,19 @@ function verifyPassword(password, stored) {
 }
 
 function signJwt(payload) {
-  const secret = process.env.JWT_SECRET || 'dev_local_secret_change_me_in_production';
+  // 密钥统一由 config/jwt_secret 解析：local 模式 + 非 development 缺 JWT_SECRET 会直接抛错
+  const secret = require('../config/jwt_secret').getJwtSecret();
   return jwt.sign(payload, secret, { expiresIn: '30d' });
+}
+
+// 存档时间戳统一为整数秒再落列。
+// Godot 的 Time.get_unix_time_from_system() 返回 float（如 1797300856.8619），
+// 直接写 game_saves.timestamp（bigint）会被 Postgres 拒绝 → 整次存档 500 →
+// 玩家在线上永远"云端同步失败"（本地看起来正常）。payload 里保留原始精度。
+function toEpochSeconds(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return Math.floor(Date.now() / 1000);
+  return Math.floor(n);
 }
 
 // ============================================================
@@ -369,7 +380,7 @@ class SQLiteStorage extends StorageAdapter {
           json(saveData.unlocked_locations, []), json(saveData.completed_milestones, []),
           json(saveData.dialogue_progress, {}), json(saveData.clue_states, {}),
           saveData.game_time || 0, json(saveData.metadata, {}),
-          slot, saveData.timestamp || Math.floor(Date.now() / 1000), payload, now, id
+          slot, toEpochSeconds(saveData.timestamp), payload, now, id
         );
     } else {
       this.db.prepare(`
@@ -387,7 +398,7 @@ class SQLiteStorage extends StorageAdapter {
           json(saveData.unlocked_locations, []), json(saveData.completed_milestones, []),
           json(saveData.dialogue_progress, {}), json(saveData.clue_states, {}),
           saveData.game_time || 0, json(saveData.metadata, {}),
-          slot, saveData.timestamp || Math.floor(Date.now() / 1000), payload, now, now
+          slot, toEpochSeconds(saveData.timestamp), payload, now, now
         );
     }
     return { save_id: id, updated_at: now };
@@ -641,7 +652,7 @@ class SupabaseStorage extends StorageAdapter {
       case_id: saveData.case_id || '',
       slot,
       save_version: saveData.save_version || 1,
-      timestamp: saveData.timestamp || Math.floor(Date.now() / 1000),
+      timestamp: toEpochSeconds(saveData.timestamp),
       payload: saveData,
       updated_at: now,
     };
