@@ -211,14 +211,10 @@ func _on_start_pressed() -> void:
 	else:
 		_show_auth(false)
 
-## 游客入口：先与云端同步一次，再决定是「继续旧存档」还是「开新档」。
-## 环境重建后本地缓存已空，但云端还留着上次的探案 —— 不同步就等于把玩家的存档丢掉。
+## 游客入口：直接进难度选择开新局。
+## 游客不允许存档（产品规则），因此这里不再做云端同步、也不再展示存档选择面板——
+## has_any_save()/get_slot_meta() 对游客恒为「不存在」，历史 saves/guest/ 残留不会露出来。
 func _resume_or_start() -> void:
-	if SaveManager and APIManager and APIManager.is_online and APIManager.has_identity():
-		await SaveManager.sync_from_server()
-	if SaveManager and SaveManager.has_any_save():
-		_show_start_panel()
-		return
 	_go_scene("res://scenes/difficulty_select.tscn")
 
 ## 开始游戏（已登录）→ 存档面板：已有存档按时间倒序（最新在上）/ 重新开始 / 返回

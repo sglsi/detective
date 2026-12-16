@@ -1192,3 +1192,34 @@ $G --headless --path godot_project --script res://tools/t_config_externalized.gd
 **实测（2026-12-15）**：探针 10/10；JWT 三模式（local+production 缺密钥 exit 1 / 注入后正常 / supabase 仅 WARN 正常启动）；脚本变量展开 `PORT→4000` 时后端监听 4000 且 `5090→4000` 经代理 health 200；Web 端（隔离 5080+3100）console/page error 0、`/api`+`/kb` 全同源无 `:3000/:3001/:8081` 绝对地址、canvas 1280×720、注册 201 / 存档 200 / 读回 200；`t_deploy_web_build.gd` 7/7（浮点 timestamp 修复后 synced）；真实 Postgres 浮点 timestamp 存档 200 且落库 `timestamp=1797300856`（整数，探针行已清理，`game_saves` 回到 5 行基线、`auth.users` 3 行）；全量 CI 31/1/0。
 
 **Web 构建已重导**：`index.pck` 159,027,680 B、`index.html` 7,103 B、版本戳 `?v=20261215101227`（两处手工补丁仍必须重打，模板与导出产物都没有）。`/` 与 `/index.html` 由 `proxy_server.py` 302 到带版本戳的地址，`curl` 不加 `-L` 会看到 0 字节。
+
+
+## 游客存档规则收口 + 注册后进度无损接续（2026-12-16）
+
+**产品规则（已定，不是缺陷）**：游客（未注册）**不允许存档**，用来鼓励注册；但游客点保存必须给**明确可操作的提示**（不能静默），且**注册完成后本局进度不能丢**。
+
+**收口点（唯一判据）**：`autoload/save_manager.gd`
+- `is_guest_blocked()` = `AuthManager.is_guest()`，与 `_user_namespace()` 同源 → 「门禁放行」与「落到用户命名空间」永远一致。上层不要再各写一套 `GameManager.is_guest`。
+- `save_to_slot()` 开头拦（`STATUS_BLOCKED` + `GUEST_BLOCKED_TEXT`，不写盘不上传）；`save_game()` 走同一入口。**内部同步链路不经过它**（`_sync_body` / `_upload_local_slot` / `_write_slot_file` 直连），加门禁不会打断云同步。
+- `get_slot_meta()` 对游客恒 `exists:false` → `has_any_save()` / `get_slot_list_sorted()` / `pick_auto_slot()` 连带收口；`load_slot()` / `sync_from_server()` 对游客直接返回。**历史 `saves/guest/*.json` 与云端 `kind=guest` 行不迁移不删除**，只是界面不可见。
+- `notify_result()` 遇「BLOCKED + 游客」改走带「立即注册」的面板，而不是普通文本横幅。
+- `local_only_once`：离线注册（无令牌）时只存本机并如实回报 `queued`。否则上传会带 `X-Guest-ID` 写进**游客**云端空间，与账号空间错位。
+- `last_save_result`：场景 `_do_save()` 签名返回 void，UI 靠它得知真实结果。
+
+**统一提示**：`scripts/ui/guest_save_prompt.gd`（CanvasLayer layer=200，带「立即注册」/「知道了」，`CenterContainer` 居中，不写死分辨率），统一由 `UIManager.show_guest_save_prompt(message, once)` 弹出；转场自动存档这类高频点用 `show_guest_save_prompt_deferred()`（等新场景就绪再弹，否则面板随旧场景一起销毁），`once=true` 由 `UIManager._guest_save_prompt_shown` 保证整局只弹一次。
+
+**游戏内注册入口**：`settings_panel` 游客态新增「注册 / 登录（可保存进度）」→ `AuthPanel.open_in_scene()`（把面板挂到 `CanvasLayer(layer=201)`，盖住 HUD），点后先关设置面板。设置里「退出当前游戏」对游客不再自动存档，改走 `_confirm_exit_lose_progress()`。
+
+**注册后接续（核心）**：`auth_panel._finish_auth()` → 若 `get_tree().current_scene` 有 `_do_save()` 就调用它（此时 `is_guest` 已 false，交出的是当前场景真实状态），无则跳过不报错。**登录已有账号且该账号云端有档时必须二选一**（载入云端 / 保留当前），绝不静默覆盖。主菜单 `_resume_or_start()` 不再同步也不再展示存档面板（游客恒无档）。
+
+**探针**：`tools/t_guest_gate.gd` + `tools/probe_guest_scene.gd`（33 断言：门禁不写盘、读档为空、提示只弹一次、注册接续逐字段一致、离线只存本机、主菜单注册不报错、**真实 scene1 走入「游客保存 → 提示 → 立即注册 → 自动存进新账号」**）。**未登记进 `run_ci.sh`（保持 31/1/0 口径）**：
+```bash
+G=godot_project/tools/godot/editor_extract/Godot_v4.7.1-stable_linux.x86_64
+$G --headless --script res://tools/t_guest_gate.gd   # 哨兵 GUEST_GATE_OK
+```
+
+**两个踩过的坑**：
+1. **备份目录不能放在 godot 工程内**：`tools/backups/` 里的 `.gd` 副本带 `class_name AuthPanel`/`SettingsPanel` → 全局类名冲突，报 `Class "X" hides a global script class` 并连带 `Static function ... not found`（表现为设置面板整块加载失败）。备份统一放仓库根 `backups/`（`/backups/guest_gate_*/` 已进 `.gitignore`；**绝不要放回 `godot_project/` 内**）。
+2. **探针不能触网**：`--script` 模式下 `APIManager` 会探测到本机 3000 并把「注册态但无令牌」的保存当成游客上传，写脏真实库。探针里用 `SaveManager.local_only_once = true` 强制只存本机；`tools/p5_save_load_test.gd` 同理。
+
+**测试预期变更（产品规则驱动，非为过 CI 改断言）**：`tools/p5_save_load_test.gd` 原先 `gm.is_guest = true` 下存档（当时游客可存），现已建立登录身份并 `local_only_once` 只存本机——游客门禁由 `t_guest_gate.gd` 专测。

@@ -509,9 +509,9 @@ func _do_think() -> void:
 		_create_notification("请先收集至少 1 条线索再使用推理墙")
 
 func _do_save(slot: int = -1) -> void:
-	# 存档为登录用户专属（游客不可存档）
+	# 存档为登录用户专属（游客不可存档）：统一提示带「立即注册」入口
 	if GameManager and GameManager.is_guest:
-		_create_notification("游客模式不支持存档 — 请返回主菜单注册/登录")
+		if UIManager: UIManager.show_guest_save_prompt()
 		return
 	# 以本场景两个观察器的已记录线索为权威（不读全局 ClueSystem，避免跨轮累计污染存档）
 	var data := {"clue_ids": [], "watson_recorded": 0, "messenger_recorded": 0,
@@ -943,7 +943,9 @@ func _save_and_continue() -> void:
 				"wall_state_messenger": _messenger_wall_state.duplicate(true),
 			})
 			SaveManager.notify_result(save_res)
-	else: _create_notification("注册后可解锁云端存档")
+	else:
+		# 游客转场自动存档：原先是静默，现在整个会话提示一次（转场后再弹，避免被销毁）
+		if UIManager: UIManager.show_guest_save_prompt_deferred()
 	await get_tree().create_timer(2.0).timeout
 	SceneLoader.transition_to("res://scenes/scene2.tscn")
 
@@ -1272,7 +1274,8 @@ func _accept_case() -> void:
 				"wall_state_messenger": _messenger_wall_state.duplicate(true),
 			})
 			SaveManager.notify_result(save_res)
-	else: _create_notification("注册后可解锁云端存档")
+	else:
+		if UIManager: UIManager.show_guest_save_prompt_deferred()
 	await get_tree().create_timer(1.0).timeout
 	SceneLoader.transition_to("res://scenes/scene2.tscn")
 

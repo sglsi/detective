@@ -27,6 +27,7 @@ var _diff_btns: Array[Button] = []
 var _full_toggle: CheckButton
 var _exit_game_btn: Button
 var _logout_btn: Button
+var _auth_btn: Button
 var _close_btn: Button
 var _exit_confirm: ConfirmationDialog
 var _exiting := false
@@ -131,10 +132,18 @@ func _build_ui() -> void:
 	_full_toggle.toggled.connect(_on_full_toggled)
 	_content.add_child(_full_toggle)
 
+	# ── 账号组（仅游客可见）──
+	# 游客不允许存档（产品规则），必须在游戏内就能注册/登录，否则只能「退出当前游戏」
+	# 回主菜单——那会销毁本局场景（进度归零的风险）。此入口复用闲置的 AuthPanel。
+	if show_menu_return and AuthManager and AuthManager.is_guest():
+		_content.add_child(_header("账　号"))
+		_auth_btn = _mk_btn("注册 / 登录（可保存进度）", _on_open_auth)
+		_content.add_child(_auth_btn)
+
 	# ── 退出组 ──
 	_content.add_child(_header("退　出"))
 	# 「退出当前游戏」= 结束本局返回主菜单（游戏内才有当前局）。
-	# 有可保存身份（真实账号或稳定游客身份）→ 先自动存档再退；无身份 → 弹确认提示进度将丢失。
+	# 已登录 → 先自动存档再退；游客 → 弹确认（游客进度不落盘，退出即丢）。
 	if show_menu_return:
 		_exit_game_btn = _mk_btn("退出当前游戏（结束本局，返回主菜单）", _on_exit_game)
 		_content.add_child(_exit_game_btn)
@@ -260,7 +269,7 @@ func _on_full_toggled(on: bool) -> void:
 	SettingsManager.set_setting("fullscreen", on)
 
 
-## 「退出当前游戏」：结束本局返回主菜单。有可保存身份先存档（游客也有云端镜像），无身份弹确认。
+## 「退出当前游戏」：结束本局返回主菜单。已登录 → 先存档再退；游客 → 弹确认（进度不落盘）。
 func _on_exit_game() -> void:
 	if _exiting:
 		return
@@ -270,12 +279,18 @@ func _on_exit_game() -> void:
 	_confirm_exit_lose_progress()
 
 
+## 仅登录用户可自动存档：游客不允许存档（产品规则）。
+## 原先这里对「有稳定游客身份的游客」返回 true，退出前会静默写一份 guest 档——
+## 与「游客不存档」冲突，也让玩家误以为进度已保存。
 func _can_autosave() -> bool:
-	if AuthManager and AuthManager.is_authenticated():
-		return true
-	if AuthManager and AuthManager.is_guest() and APIManager and APIManager.has_identity():
-		return true
-	return false
+	return AuthManager != null and AuthManager.is_authenticated()
+
+
+## 游客在游戏内注册/登录（P0-4）：先关掉设置面板，避免盖住 AuthPanel
+func _on_open_auth() -> void:
+	closed.emit()
+	queue_free()
+	AuthPanel.open_in_scene(get_tree(), "register")
 
 
 func _exit_with_save() -> void:
@@ -291,13 +306,13 @@ func _exit_with_save() -> void:
 		SceneLoader.transition_to("res://scenes/main_menu.tscn")
 
 
-## 无身份可存：弹确认，明确提示「退出将丢失本局进度」，确认后才退。
+## 不可存身份（游客）：弹确认，明确提示「退出将丢失本局进度」，并指向游戏内注册入口。
 func _confirm_exit_lose_progress() -> void:
 	if _exit_confirm:
 		return
 	_exit_confirm = ConfirmationDialog.new()
 	_exit_confirm.title = "退出当前游戏"
-	_exit_confirm.dialog_text = "当前为未登录身份，退出后将丢失本局进度。是否继续？"
+	_exit_confirm.dialog_text = "游客模式进度不会保存，退出后将丢失本局进度。\n注册账号后即可保存进度——可先取消，在「账号」里注册。\n\n仍要退出吗？"
 	_exit_confirm.ok_button_text = "继续退出"
 	_exit_confirm.cancel_button_text = "取消"
 	_exit_confirm.confirmed.connect(_do_exit)

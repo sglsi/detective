@@ -200,14 +200,14 @@ func _on_submit_pressed() -> void:
 		AuthManager.login(email, password)
 
 func _on_registration_success(_user_id: String, username: String) -> void:
-	_status_label.text = "注册成功，欢迎 " + username + "！"
+	_status_label.text = "注册成功，正在保存本局进度…"
 	_submit_btn.disabled = false
-	_show_result_and_close("✅ 注册成功：" + username)
+	_finish_auth("register", "✅ 注册成功：" + username)
 
 func _on_login_success(_user_id: String, username: String) -> void:
-	_status_label.text = "登录成功，欢迎回来 " + username + "！"
+	_status_label.text = "登录成功，正在核对云端进度…"
 	_submit_btn.disabled = false
-	_show_result_and_close("✅ 登录成功：" + username)
+	_finish_auth("login", "✅ 登录成功：" + username)
 
 func _on_login_failed(error: String) -> void:
 	_status_label.text = "操作失败：" + error
@@ -216,6 +216,122 @@ func _on_login_failed(error: String) -> void:
 func _on_registration_failed(error: String) -> void:
 	_status_label.text = "操作失败：" + error
 	_submit_btn.disabled = false
+
+# ============ 游戏内入口（P0-4） ============
+
+## 把面板挂到当前场景最上层并返回实例。用 CanvasLayer(layer=201) 承载，
+## 避免被场景 HUD（工具栏 layer 128）与设置面板盖住；随场景切换自动销毁。
+static func open_in_scene(tree: SceneTree, mode: String = "register") -> Control:
+	if tree == null:
+		return null
+	var host: Node = tree.current_scene
+	if host == null:
+		host = tree.root
+	var existed := host.get_node_or_null("AuthPanelLayer")
+	if existed:
+		host.remove_child(existed)
+		existed.queue_free()
+	var layer := CanvasLayer.new()
+	layer.name = "AuthPanelLayer"
+	layer.layer = 201
+	host.add_child(layer)
+	var script: GDScript = load("res://scripts/ui/auth_panel.gd")
+	var panel: Control = script.new()
+	panel.name = "AuthPanel"
+	panel.set_mode(mode)
+	layer.add_child(panel)
+	return panel
+
+# ============ 进度接续（P0-5） ============
+
+## 注册 / 登录成功后的进度接续。核心保证：游客在游戏内注册后，
+## 本局进度不会丢——直接让当前场景交出它自己的真实状态并存到新账号命名空间。
+##   scene 无 _do_save（主菜单等）→ 跳过，不报错
+##   login 且该账号云端已有档 → 必须让玩家二选一，不得静默覆盖任一方
+func _finish_auth(kind: String, ok_msg: String) -> void:
+	var tree := get_tree()
+	var scene: Node = tree.current_scene if tree else null
+	var suffix := ""
+	if scene != null and scene.has_method("_do_save"):
+		if kind == "login":
+			var cloud: Array = await _cloud_saves()
+			if not cloud.is_empty():
+				_ask_cloud_or_local(scene, cloud)
+				return
+		suffix = await _save_current(scene)
+	_show_result_and_close(ok_msg + suffix)
+
+## 让当前场景把自己存进「新身份」的命名空间，返回可拼接到提示末的说明。
+func _save_current(scene: Node) -> String:
+	if SaveManager == null:
+		return "\n存档系统不可用，本局进度暂未保存"
+	# 离线注册（无令牌）：只存本机，不拿 X-Guest-ID 去写游客云端空间
+	SaveManager.local_only_once = not (APIManager and APIManager.has_auth_token())
+	await scene._do_save()
+	SaveManager.local_only_once = false
+	var r: Dictionary = SaveManager.last_save_result
+	match str(r.get("status", "")):
+		SaveManager.STATUS_SYNCED:
+			return "\n本局进度已保存到你的账号"
+		SaveManager.STATUS_QUEUED, SaveManager.STATUS_CLOUD_FAILED:
+			return "\n已在本机保存，联网登录后自动同步"
+		_:
+			return "\n本局暂不可存（" + str(r.get("message", "当前界面不支持保存")) + "），请离开结算/转场界面后重试"
+
+## 该账号云端已有的存档（只取有内容的），按时间倒序
+func _cloud_saves() -> Array:
+	if not APIManager or not APIManager.is_online or not APIManager.has_auth_token():
+		return []
+	if SaveManager == null:
+		return []
+	var res: Dictionary = await SaveManager.get_cloud_saves()
+	if res.get("error", true):
+		return []
+	var saves = res.get("data", {}).get("saves", [])
+	if not saves is Array:
+		return []
+	var out: Array = []
+	for s in saves:
+		if s is Dictionary and not str(s.get("case_id", "")).strip_edges().is_empty():
+			out.append(s)
+	out.sort_custom(func(a, b): return int(a.get("timestamp", 0)) > int(b.get("timestamp", 0)))
+	return out
+
+## 登录已有账号且云端有档：二选一，绝不静默覆盖
+func _ask_cloud_or_local(scene: Node, cloud: Array) -> void:
+	var newest: Dictionary = cloud[0]
+	var dlg := ConfirmationDialog.new()
+	dlg.title = "该账号已有云端存档"
+	dlg.dialog_text = "云端已有一份进度（槽位 " + str(int(newest.get("slot", 0))) + " · " + str(newest.get("scene_id", "")) + "）。\n请选择要保留的进度：\n· 载入云端进度 —— 放弃本局当前的游客进度\n· 保留当前进度 —— 把本局进度存到你的账号（自动选槽位）"
+	dlg.ok_button_text = "载入云端进度"
+	dlg.cancel_button_text = "稍后再说"
+	dlg.confirmed.connect(func(): _load_cloud_progress(newest))
+	dlg.add_button("保留当前进度", true, "keep_local")
+	dlg.custom_action.connect(func(action: StringName):
+		if action == &"keep_local":
+			dlg.queue_free()
+			_keep_local_progress(scene))
+	dlg.canceled.connect(func():
+		dlg.queue_free()
+		_show_result_and_close("✅ 登录成功：云端与本机进度均已保留，未做改动"))
+	add_child(dlg)
+	dlg.popup_centered()
+
+func _load_cloud_progress(meta: Dictionary) -> void:
+	var slot := int(meta.get("slot", 0))
+	var scene_id := str(meta.get("scene_id", ""))
+	if GameManager:
+		GameManager.current_slot = slot
+	var ok: bool = await SaveManager.load_slot(slot)
+	_show_result_and_close("✅ 已载入云端进度" if ok else "云端进度载入失败，请稍后重试")
+	if ok and scene_id != "":
+		var path := "res://scenes/" + scene_id + ".tscn"
+		if ResourceLoader.exists(path) and SceneLoader:
+			SceneLoader.transition_to(path)
+
+func _keep_local_progress(scene: Node) -> void:
+	var suffix := await _save_current(scene)
+	_show_result_and_close("✅ 登录成功" + suffix)
 
 func _show_result_and_close(msg: String) -> void:
 	if UIManager:

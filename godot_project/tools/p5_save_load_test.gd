@@ -46,10 +46,15 @@ func run_test() -> void:
 	var dp = root.get_node_or_null("/root/DialogueProgress")
 	var sm = root.get_node_or_null("/root/SaveManager")
 
+	# 产品规则（2026-12-16）：游客不允许存档，游客门禁由 tools/t_guest_gate.gd 专测。
+	# 本用例只验证 SaveManager 对四类状态的收集/恢复，故先建立登录身份再存读档。
+	var auth = root.get_node_or_null("/root/AuthManager")
+	auth.current_auth_state = auth.AuthState.REGISTERED
+	auth.user_data = {"id": "e2e_save_load_user", "username": "e2e"}
+	gm.is_guest = false
 	_clean_old_save()
 
 	# 1. 注入状态
-	gm.is_guest = true
 	gm.current_case_id = "case_blood"
 	gm.current_scene_id = "scene_02"
 
@@ -72,7 +77,8 @@ func run_test() -> void:
 		% [cs.discovered_clues.size(), gm.completed_milestones.size(),
 		   mm.unlocked_locations.size(), dp.get_dialogue_progress().size()])
 
-	# 2. 保存
+	# 2. 保存（强制只存本机：CI 环境不触网、不写共享库）
+	sm.local_only_once = true
 	var save_res = await sm.save_game()
 	if save_res.get("error", true):
 		failures.append("save_game 返回错误: " + str(save_res))
@@ -134,6 +140,7 @@ func run_test() -> void:
 		failures.append("对话进度节点未恢复: " + str(dlg))
 
 	# 6. 汇总
+	_clean_old_save()
 	if failures.is_empty():
 		print("SAVE_LOAD_E2E_OK — 存读档四类状态收集/恢复一致")
 	else:
@@ -145,3 +152,15 @@ func _clean_old_save() -> void:
 	var dir := DirAccess.open("user://")
 	if dir != null and dir.file_exists("save_game.json"):
 		dir.remove("save_game.json")
+	# 清掉本用例的命名空间，保证可重复执行
+	var ns := "user://saves/e2e_save_load_user"
+	var d := DirAccess.open(ns)
+	if d != null:
+		d.list_dir_begin()
+		var f := d.get_next()
+		while f != "":
+			if not d.current_is_dir():
+				DirAccess.remove_absolute(ns + "/" + f)
+			f = d.get_next()
+		d.list_dir_end()
+		DirAccess.remove_absolute(ns)

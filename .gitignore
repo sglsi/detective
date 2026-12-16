@@ -74,3 +74,6 @@ godot_project/tools/godot/editor_extract/
 # *.import stores import params such as compress/mode. Audio is now uncompressed PCM;
 # if these are not versioned, re-import elsewhere falls back to the default Lossy.
 !godot_project/assets/audio/**/*.import
+
+# 本地改动前的源文件快照（仅本机留档，不入库；切勿放进 godot_project/ 内，会与全局 class_name 冲突）
+/backups/guest_gate_*/

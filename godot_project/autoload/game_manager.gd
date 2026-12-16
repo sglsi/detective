@@ -168,7 +168,8 @@ func return_to_menu() -> void:
 
 # ============ 注册/登录 ============
 
-## 注册用户（迁移游客数据）
+## 注册用户。仅转发给 AuthManager，**不做游客数据迁移**：
+## 游客进度在内存里（autoload），注册后由 AuthPanel 让当前场景 `_do_save()` 直接存进新账号。
 func register_user(username: String, email: String, password: String, phone: String = "") -> void:
 	if AuthManager:
 		AuthManager.register(username, email, password, phone)

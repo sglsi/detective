@@ -979,9 +979,9 @@ func on_use_prop(prop_id: String) -> void:
 
 # ===================== 存 / 读档（通用核心） =====================
 func _do_save(slot: int = -1) -> void:
-	# 存档为登录用户专属（游客不可存档）
+	# 存档为登录用户专属（游客不可存档）：统一提示带「立即注册」入口，玩家当场就能注册
 	if GameManager and GameManager.is_guest:
-		_ui.show_notification("游客模式不支持存档 — 请返回主菜单注册/登录")
+		if UIManager: UIManager.show_guest_save_prompt()
 		return
 	var data := {"clue_ids": []}
 	# 以本场景本地进度为权威（不读全局 ClueSystem，避免跨轮累计污染存档）
@@ -999,6 +999,10 @@ func _do_save(slot: int = -1) -> void:
 func _do_load() -> void:
 	if not SaveManager:
 		_ui.show_notification("存档系统不可用")
+		return
+	# 游客没有存档可读（产品规则）：给统一提示，而不是让面板列出历史 guest 残留
+	if GameManager and GameManager.is_guest:
+		if UIManager: UIManager.show_guest_save_prompt()
 		return
 	# 先与云端同步：本地缓存（Web 端 IndexedDB）会随环境重建/换设备消失，
 	# 不同步就读不到云端存档（表现为"暂无存档"）。游客同样需要——
@@ -1500,6 +1504,10 @@ func _save_and_transition(scene_key: String, next_path: String) -> void:
 			if ids.is_empty() and cs:
 				for cid in cs.get_collected_ids(clue_source()): ids.append(cid)
 			await sv.request_save(scene_key, _phase, {"clue_ids": ids})
+		else:
+			# 转场自动存档对游客不可用：原先是完全静默，玩家毫无感知。
+			# 整个游客会话只提示一次；推迟到新场景就绪后再弹，免得随本次转场一起被销毁。
+			if UIManager: UIManager.show_guest_save_prompt_deferred()
 	var sl = SceneLoader
 	if sl: sl.transition_to(next_path)
 

@@ -635,6 +635,9 @@ func _go_to_next_scene_continue(route: String = "A") -> void:
 	if GameManager and not GameManager.is_guest and SaveManager:
 		var ids := ClueSystem.get_collected_ids(clue_source()) if ClueSystem else []
 		await SaveSystem.request_save("scene4", Phase.TRANSITION, {"clue_ids": ids, "route": route})
+	elif UIManager:
+		# 游客转场自动存档原先完全静默：整个会话提示一次，转场后再弹
+		UIManager.show_guest_save_prompt_deferred()
 	SceneLoader.transition_to("res://scenes/scene5.tscn")
 
 # ===================== 自定义选项面板：已上提到基类 DetectiveScene._show_choice_panel（统一实现） =====================

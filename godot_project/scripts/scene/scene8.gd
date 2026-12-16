@@ -246,6 +246,9 @@ func _scene8_continue() -> void:
 	if GameManager and not GameManager.is_guest and SaveManager:
 		var ids := ClueSystem.get_collected_ids(clue_source()) if ClueSystem else []
 		await SaveSystem.request_save("scene8", Phase.TRANSITION, {"clue_ids": ids})
+	elif UIManager:
+		# 游客结案自动存档原先完全静默：整个会话提示一次（延迟到本场景 UI 就绪后再弹）
+		UIManager.show_guest_save_prompt_deferred()
 	if GameManager:
 		GameManager.end_case("completed")
 	_create_notification("案件告破 — 结局已评定")

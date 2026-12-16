@@ -50,6 +50,22 @@ const SYNC_THROTTLE_SEC: int = 10
 var _last_sync_time: int = 0
 var _syncing: bool = false
 
+# ============ 游客门禁（产品规则：游客不允许存档） ============
+# 游客存档会让玩家产生「进度已保存」的错觉（换设备/清缓存即丢），故产品上禁止存档以鼓励注册。
+# 判据只此一处：AuthManager.is_guest()（== 非 LOGGED_IN/REGISTERED），与 _user_namespace() 同源，
+# 保证「门禁放行」与「落到用户命名空间」永远一致。上层不要再各写一套 GameManager.is_guest 判据。
+const GUEST_BLOCKED_TEXT := "游客模式不支持存档。注册账号后即可保存进度。"
+
+## 仅本次本机保存：离线注册（无令牌）后接续保存用——跳过云端镜像，
+## 否则会带着 X-Guest-ID 把进度写进**游客**云端空间，与账号空间错位。
+var local_only_once: bool = false
+
+## 最近一次保存的统一状态结果（UI 需要在不改 _do_save 签名的前提下得知真实结果）
+var last_save_result: Dictionary = {}
+
+func is_guest_blocked() -> bool:
+	return AuthManager != null and AuthManager.is_guest()
+
 ## 文件名安全化：仅保留字母/数字/下划线/连字符，其余替换为下划线
 func _sanitize_dir_name(raw: String) -> String:
 	var out := ""
@@ -130,6 +146,10 @@ func has_any_save() -> bool:
 ## 读取单个槽位的摘要信息（不加载完整进度，仅用于列表展示）
 ## 主档不可用时回退备份：玩家在列表里仍能看到可读的那份存档。
 func get_slot_meta(slot: int) -> Dictionary:
+	# 游客没有存档空间：历史 saves/guest/ 残留文件与云端 kind=guest 行一律不迁移不删除（数据保护），
+	# 但界面上必须「不存在」——否则游客会看到并读回旧档，与「游客不允许存档」的产品规则冲突。
+	if is_guest_blocked():
+		return {"slot": slot, "exists": false, "timestamp": 0, "scene_id": "", "case_id": "", "difficulty": 0, "label": ""}
 	var json := _read_slot_payload(slot)
 	if json.is_empty():
 		return {"slot": slot, "exists": false, "timestamp": 0, "scene_id": "", "case_id": "", "difficulty": 0, "label": ""}
@@ -241,6 +261,12 @@ func save_game() -> Dictionary:
 ##   queued       : 是否因离线/无网入队等待同步
 ##   text         : 可直接展示给玩家的文案
 func save_to_slot(slot: int) -> Dictionary:
+	# 游客门禁（唯一收口点）：不写盘、不上传。所有上层保存入口（场景 _do_save /
+	# 侧栏 / 徽章 / 设置退出前存档）都会落到这里，因此行为天然统一。
+	# 内部同步链路（_sync_body / _upload_local_slot / _write_slot_file）不经过本函数，
+	# 不会因为这道门禁被打断。
+	if is_guest_blocked():
+		return _status_result(STATUS_BLOCKED, {}, GUEST_BLOCKED_TEXT)
 	if slot < 0 or slot >= SLOT_COUNT:
 		return _status_result(STATUS_BLOCKED, {}, "无效存档槽位: " + str(slot))
 	_build_save_data()
@@ -261,6 +287,11 @@ func save_to_slot(slot: int) -> Dictionary:
 	#    「自认已登录、却没有任何凭据」的状态（注册接口未返回令牌 / 会话已被降级），
 	#    此时发出的 POST /api/saves 既无 Authorization 也无 X-Guest-ID，
 	#    后端只能回 401「未提供认证令牌」——功能没变好，只多一条控制台红字。
+	if local_only_once:
+		# 离线注册：只有本机身份，没有令牌。此时上传会带 X-Guest-ID 落到游客云端空间，
+		# 与账号空间错位，故只存本机并如实回报 queued（联网登录后由 sync 补传）。
+		local_only_once = false
+		return _status_result(STATUS_QUEUED, local_res, "已保存到本机，联网登录后自动同步")
 	if APIManager == null or not APIManager.has_identity():
 		return _status_result(STATUS_CLOUD_FAILED, local_res, "尚无可用身份，云端同步不可用")
 
@@ -290,6 +321,7 @@ func _status_result(status: String, base: Dictionary, message: String = "") -> D
 		res["message"] = message
 	var t := status_text(status)
 	res["text"] = t if t != "" else str(res.get("message", ""))
+	last_save_result = res
 	return res
 
 ## 状态 → 玩家可见文案
@@ -305,6 +337,13 @@ func status_text(status: String) -> String:
 ## with_time: 成功类提示后附本地时间（场景内保存的原有效果）
 func notify_result(result: Dictionary, with_time: bool = false) -> void:
 	var status := str(result.get("status", STATUS_BLOCKED))
+	# 游客被门禁拦下：统一走带「立即注册」入口的提示（P0-2）。
+	# 注意顺序——必须在 status_text 之前分流，否则会退化成一条没有入口的普通文本横幅。
+	# 徽章等静默调用方（badge_system._persist）不调用本函数，因此不会被弹窗打扰。
+	if status == STATUS_BLOCKED and is_guest_blocked():
+		if UIManager:
+			UIManager.show_guest_save_prompt()
+		return
 	var text := status_text(status)
 	if text.is_empty():
 		text = str(result.get("message", "保存失败，请重试"))
@@ -436,6 +475,11 @@ func load_game(slot: int = 0) -> bool:
 ## 丢失、换设备、换浏览器）时从云端拉回并落地到本地缓存 —— 云端是权威副本，
 ## 本地只是加速读档的缓存。
 func load_slot(slot: int) -> bool:
+	# 游客没有存档可读（产品规则：游客不允许存档）：不发请求、不写本地、不报错。
+	# 与 get_slot_meta 的游客分支保持一致，避免「列表里没有、却仍能从云端拉回」的漏洞。
+	if is_guest_blocked():
+		no_save_found.emit()
+		return false
 	if slot < 0 or slot >= SLOT_COUNT:
 		no_save_found.emit()
 		return false
@@ -479,6 +523,10 @@ func _restore_slot_from_server(slot: int) -> bool:
 ##   相同     → 不动
 ## force=true 时无视节流窗口、且不信 is_online 缓存（登录后/网络恢复需要立即裁决）。
 func sync_from_server(force: bool = false) -> Dictionary:
+	# 游客整条云链路关闭：游客云端档案已不可见（get_slot_meta 恒不存在），再同步只会
+	# 把 kind=guest 的历史行写回本地缓存，制造「看得见但读不到」的脏状态。
+	if is_guest_blocked():
+		return {"error": false, "synced": 0, "uploaded": 0, "skipped": true, "message": "游客不参与云端同步"}
 	# 重入保护：force 路径里的 probe_now() 会把 is_online 翻成 true，从而触发
 	# connectivity_changed → _on_connectivity_changed → 再进本函数。不挡住的话
 	# 两轮同步会并行跑（各自拉一次列表再各自上传），把「谁权威」裁决彻底搅乱。
