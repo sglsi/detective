@@ -50,6 +50,21 @@ func _purge_probe_namespace(sm) -> void:
 	d.list_dir_end()
 	DirAccess.remove_absolute(ns_dir)
 
+## 线索 id 集合（排序后比较，避免顺序差异造成假不一致）
+func _sorted_ids(source) -> Array:
+	var out: Array = []
+	if source is Dictionary:
+		for k in source.keys():
+			out.append(str(k))
+	elif source is Array:
+		for e in source:
+			if e is Dictionary:
+				out.append(str(e.get("id", "")))
+			else:
+				out.append(str(e))
+	out.sort()
+	return out
+
 func _mem_snapshot() -> Dictionary:
 	var gm = root.get_node_or_null("GameManager")
 	var cs = root.get_node_or_null("ClueSystem")
@@ -59,6 +74,8 @@ func _mem_snapshot() -> Dictionary:
 		"case_id": gm.current_case_id,
 		"scene_id": gm.current_scene_id,
 		"clue_count": cs.clue_count,
+		"clue_ids": _sorted_ids(cs.get_collected_ids("")),
+		"clue_state_ids": _sorted_ids(cs.get_clue_states().keys()),
 		"observation_score": star.observation_score,
 		"reasoning_score": star.reasoning_score,
 		"insight_score": star.insight_score,
@@ -88,19 +105,28 @@ func _run() -> void:
 	# 探针自身命名空间复位（可重复执行）
 	_purge_probe_namespace(sm)
 
-	# 造一份「游客在玩」的内存进度
+	# 造一份「游客在玩」的内存进度。
+	# 线索走探针场景的 plant_playing_progress()（真实 .tres id + ClueSystem 公开 API），
+	# 保证 clue_count / collected_clues / case_wall_state 都非零且真的会进 _build_save_data() 的 payload。
+	var stub = load("res://tools/probe_guest_scene.gd").new()
+	stub.name = "ProbeGuestScene"
+	root.add_child(stub)
+	current_scene = stub
 	gm.current_case_id = "case_blood_letter"
 	gm.current_scene_id = "scene1"
-	cs.clear_collected()
-	cs.collect_clue("c_probe_1", "怀表", "停在三点一刻", true, "watson")
-	cs.collect_clue("c_probe_2", "泥脚印", "鞋跟有泥", true, "watson")
+	stub.plant_playing_progress()
 	star.observation_score = 3
 	star.reasoning_score = 2
 	star.insight_score = 1
 	kb.notes.clear()
 	kb.notes.append({"entry_id": "kb_probe_1", "text": "探针笔记一"})
 	kb.notes.append({"entry_id": "kb_probe_2", "text": "探针笔记二"})
-	cs.case_wall_state = {"nodes": {"c_probe_1": 1, "c_probe_2": 1}, "edges": [["c_probe_1", "c_probe_2"]]}
+
+	# 防空转前置自证：这些字段若为 0/空，后面「一致」类断言等于没验
+	_check(cs.clue_count > 0, "游客内存线索数非零（防空 vs 空空转）", "clue_count=" + str(cs.clue_count))
+	_check(cs.get_collected_ids("").size() > 0, "游客内存已收集线索 id 非零",
+		"ids=" + str(_sorted_ids(cs.get_collected_ids(""))))
+	_check(not cs.case_wall_state.is_empty(), "游客内存推理墙状态非空")
 
 	var guest_slot_path: String = sm.slot_path(0)
 	_check(guest_slot_path.contains("saves/guest/"), "游客命名空间为 guest", guest_slot_path)
@@ -161,9 +187,7 @@ func _run() -> void:
 		prompt.queue_free()
 
 	# ---------- 4) P0-5 注册后进度无损接续 ----------
-	var stub = load("res://tools/probe_guest_scene.gd").new()
-	stub.name = "ProbeGuestScene"
-	root.add_child(stub)
+	# current_scene 已在基线阶段切到探针假场景（它持有非零线索进度）
 	current_scene = stub
 	var before := _mem_snapshot()
 
@@ -190,17 +214,31 @@ func _run() -> void:
 			_check(str(payload.get("case_id", "")) == str(before.case_id), "current_case_id 一致", str(payload.get("case_id", "")))
 			_check(str(payload.get("scene_id", "")) == str(before.scene_id) and str(before.scene_id) != "",
 				"scene_state.scene_id 一致且非空", str(payload.get("scene_id", "")))
-			_check(int(payload.get("clue_count", -1)) == int(before.clue_count), "线索数量一致",
-				str(payload.get("clue_count", -1)) + " vs " + str(before.clue_count))
+			_check(int(payload.get("clue_count", -1)) == int(before.clue_count) and int(before.clue_count) > 0,
+				"线索数量一致且非零（clue_count）",
+				"存档=" + str(payload.get("clue_count", -1)) + " 内存=" + str(before.clue_count))
+			var saved_collected := _sorted_ids(payload.get("collected_clues", []))
+			_check(saved_collected == before.clue_ids and saved_collected.size() > 0,
+				"线索 id 集合逐个一致（collected_clues）",
+				"存档=" + str(saved_collected) + " 内存=" + str(before.clue_ids))
+			var saved_states := _sorted_ids(payload.get("clue_states", {}))
+			_check(saved_states == before.clue_state_ids and saved_states.size() > 0,
+				"线索发现态 id 集合逐个一致（clue_states）",
+				"存档=" + str(saved_states) + " 内存=" + str(before.clue_state_ids))
+			_check(int(before.observation_score) > 0 and int(before.reasoning_score) > 0
+				and int(before.insight_score) > 0, "三维星级前置非零（防 0 vs 0 空转）",
+				str(before.observation_score) + "/" + str(before.reasoning_score) + "/" + str(before.insight_score))
 			_check(int(payload.get("observation_score", -1)) == int(before.observation_score)
 				and int(payload.get("reasoning_score", -1)) == int(before.reasoning_score)
 				and int(payload.get("insight_score", -1)) == int(before.insight_score),
 				"三维星级一致", str(payload.get("observation_score", -1)) + "/" + str(payload.get("reasoning_score", -1)) + "/" + str(payload.get("insight_score", -1)))
 			var notes: Array = payload.get("kb_notes", [])
+			_check(int(before.kb_notes) > 0, "KB 笔记前置非零（防 0 vs 0 空转）", "内存=" + str(before.kb_notes))
 			_check(notes.size() == int(before.kb_notes), "KB 笔记条数一致", str(notes.size()) + " vs " + str(before.kb_notes))
 			var wall_json := JSON.stringify(before.wall)
 			var wall_roundtrip := JSON.stringify(JSON.parse_string(wall_json))
-			_check(JSON.stringify(payload.get("case_wall_state", {})) == wall_roundtrip, "推理墙状态一致",
+			_check(not (before.wall as Dictionary).is_empty()
+				and JSON.stringify(payload.get("case_wall_state", {})) == wall_roundtrip, "推理墙状态一致（非空）",
 				"存档=" + JSON.stringify(payload.get("case_wall_state", {})) + " 内存=" + wall_roundtrip)
 			_check(not bool(payload.get("is_guest", true)), "存档内 is_guest=false")
 			_check(str(sm.last_save_result.get("status", "")) == sm.STATUS_QUEUED,
@@ -299,6 +337,7 @@ func _run() -> void:
 	gm.current_case_id = ""
 	gm.current_scene_id = ""
 	cs.clear_collected()
+	cs.restore_clue_states({})   # 清 discovered_clues / clue_count，别把探针线索留给后续
 	kb.notes.clear()
 	star.observation_score = 0
 	star.reasoning_score = 0

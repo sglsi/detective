@@ -1212,11 +1212,12 @@ $G --headless --path godot_project --script res://tools/t_config_externalized.gd
 
 **注册后接续（核心）**：`auth_panel._finish_auth()` → 若 `get_tree().current_scene` 有 `_do_save()` 就调用它（此时 `is_guest` 已 false，交出的是当前场景真实状态），无则跳过不报错。**登录已有账号且该账号云端有档时必须二选一**（载入云端 / 保留当前），绝不静默覆盖。主菜单 `_resume_or_start()` 不再同步也不再展示存档面板（游客恒无档）。
 
-**探针**：`tools/t_guest_gate.gd` + `tools/probe_guest_scene.gd`（33 断言：门禁不写盘、读档为空、提示只弹一次、注册接续逐字段一致、离线只存本机、主菜单注册不报错、**真实 scene1 走入「游客保存 → 提示 → 立即注册 → 自动存进新账号」**）。**未登记进 `run_ci.sh`（保持 31/1/0 口径）**：
+**探针**：`tools/t_guest_gate.gd` + `tools/probe_guest_scene.gd`（46 断言：门禁不写盘、读档为空、提示只弹一次、注册接续逐字段一致、离线只存本机、主菜单注册不报错、**真实 scene1 走入「游客保存 → 提示 → 立即注册 → 自动存进新账号」**）。**未登记进 `run_ci.sh`（保持 31/1/0 口径）**：
 ```bash
 G=godot_project/tools/godot/editor_extract/Godot_v4.7.1-stable_linux.x86_64
 $G --headless --script res://tools/t_guest_gate.gd   # 哨兵 GUEST_GATE_OK
 ```
+**接续断言必须非零（防空转）**：探针场景的 `plant_playing_progress()` 用 `data/clues/` 里真实存在的 `.tres` id（`clue_note`/`clue_pill`/`clue_footprint`）走 `discover_clue()` + `collect_clue_from_catalog()` 造进度，覆盖 payload 的三处线索字段（`clue_count` / `clue_states` / `collected_clues`）。断言写法固定为「先自证内存侧 > 0，再逐 id 集合对比」——曾因探针无任何线索，`clue_count 0.0 vs 0` 一致通过（空转）。星级/笔记/推理墙同理都有非零前置断言。
 
 **两个踩过的坑**：
 1. **备份目录不能放在 godot 工程内**：`tools/backups/` 里的 `.gd` 副本带 `class_name AuthPanel`/`SettingsPanel` → 全局类名冲突，报 `Class "X" hides a global script class` 并连带 `Static function ... not found`（表现为设置面板整块加载失败）。备份统一放仓库根 `backups/`（`/backups/guest_gate_*/` 已进 `.gitignore`；**绝不要放回 `godot_project/` 内**）。
