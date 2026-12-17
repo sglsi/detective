@@ -1224,3 +1224,33 @@ $G --headless --script res://tools/t_guest_gate.gd   # 哨兵 GUEST_GATE_OK
 2. **探针不能触网**：`--script` 模式下 `APIManager` 会探测到本机 3000 并把「注册态但无令牌」的保存当成游客上传，写脏真实库。探针里用 `SaveManager.local_only_once = true` 强制只存本机；`tools/p5_save_load_test.gd` 同理。
 
 **测试预期变更（产品规则驱动，非为过 CI 改断言）**：`tools/p5_save_load_test.gd` 原先 `gm.is_guest = true` 下存档（当时游客可存），现已建立登录身份并 `local_only_once` 只存本机——游客门禁由 `t_guest_gate.gd` 专测。
+
+## 登录「云端/当前」二选一实测 + 登录时序缺陷（2026-12-17，**缺陷未修，待确认**）
+
+**测试方式**：零生产库写入 —— 本地 mock 后端（`/api/auth/login`、`/api/auth/me`、`/api/saves`、`/api/saves/slot/N`、`/api/progress`，含 `/mock/reset`、`/mock/state` 控制面记录**每个请求**与云端当前内容），探针 `tools/t_probe_login_choice.gd` 把 `APIManager.base_url` 指过去，用真实 `AuthManager.login()` 走完整信号链，再按分支按真实按钮/`custom_action`/`canceled` 触发。零真实后端调用、零 `game_saves` 写入。
+
+**三分支实测（cloud_ts=1797470000 > local_ts=1797466400）**：
+| 分支 | 结果 |
+|---|---|
+| 载入云端进度（本地已有同槽档） | 内存 → `case_cloud` ✅；云端未被改写（`uploads=[]`）✅；本地槽位 0 = 云端副本，旧档进 `.bak` |
+| 保留当前进度 | `POST /api/saves` 新增槽位 1，云端槽位 0 保留 ✅；**但上传的是 `case_local_previous`（旧本机档），不是本局真正的当前进度 `case_local_current`** ❌ |
+| 稍后再说 | 云端未动（`uploads=[]`）✅；但本地槽位 0 已被云端覆盖、内存已被替换，提示却写「未做改动」❌ |
+
+**关键时序（都发生在对话框弹出之前）**：登录成功 → `auth_state_changed(LOGGED_IN)` → `game_manager.gd:69-72` `_sync_cloud_data()` → `game_manager.gd:194` `SaveManager.load_game()` → `save_manager.gd:471-487` `load_slot(0)`（**本地优先**）→ `_restore_from_dict()` 直接把本局内存进度换成既有档；同时 `save_manager.gd:525-585` `sync_from_server(true)` 并行跑完。实测 `dialog_shown` 快照里 `syncing=false`、`sync_last_time` 已写入、mock 已收到 `GET /api/saves`×2 + `GET /api/saves/slot/0`（本地缺失时）或 `POST /api/saves`（本地较新时）。
+
+**缺陷 1（P0，会丢数据）登录瞬间隐式上传/读档，抢在用户选择之前**：当「该账号本机档 ts > 云端同槽 ts」（含**本机时钟漂移**、旧版本地档残留、云端被回滚等情形）→ `save_manager.gd:579` 直接把本地档上传，**覆盖云端同槽**（实测云端槽位 0 从 `case_cloud` 变成 `case_local_previous`），且此后选「载入云端进度」也只能拿回刚被覆盖的那份，原云端内容不可恢复（云端无 `.bak`）。另一方向（云端较新）→ 内存当前进度在对话框前被替换，用户再选「保留当前进度」保存的是被替换后的旧档。
+最小修复：`game_manager.gd:69-72` 登录回调里**不要**调 `_sync_cloud_data()`（去掉隐式 `load_game()`）；把「读档 / 上传」全部交给 `auth_panel.gd:308-334` 的显式选择之后再触发，即 `_load_cloud_progress` / `_keep_local_progress` 各自结束时再 `sync_from_server(true)`。
+
+**缺陷 2（P1，语义）「载入云端进度」不保证真的读云端**：`auth_panel.gd:325` 用 `SaveManager.load_slot(slot)`，而 `save_manager.gd:486-487` 本地优先 → 本地有同槽文件就直接读本机副本，提示仍写「✅ 已载入云端进度」。最小修复：`_load_cloud_progress` 改走 `SaveManager._fetch_slot_from_server(slot)` → 非空再 `_write_slot_file` + `_restore_from_dict`；或给 `load_slot` 加 `prefer_server`。
+
+**缺陷 3（P2，文案）**`auth_panel.gd:316` cancel 文案「云端与本机进度均已保留，未做改动」与事实不符（见上表第三行）。
+
+**复现**：
+```bash
+python3 godot_project/tools/mock_backend.py 5399 &
+G=godot_project/tools/godot/editor_extract/Godot_v4.7.1-stable_linux.x86_64
+MOCK_URL=http://127.0.0.1:5399 GATE_BRANCH=cancel CLOUD_TS=1797470000 LOCAL_TS=1797473600 \
+  $G --headless --path godot_project --script res://tools/t_probe_login_choice.gd
+# GATE_BRANCH=cloud|local|cancel；LOCAL_SLOT0=absent 验证「本地缺失 → 真从云端拉回」
+```
+探针自带清理（还原 `user://session.json`、删除自己造的 `user://saves/mock_user_a`）。
