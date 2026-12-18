@@ -60,6 +60,17 @@ func _write_json(path: String, data: Dictionary) -> void:
 		f.store_string(JSON.stringify(data, "\t"))
 		f.close()
 
+var _pass := 0
+var _fail := 0
+
+func _check(cond: bool, label: String, detail: String = "") -> void:
+	if cond:
+		_pass += 1
+		print("[PASS] ", label, ("  " + detail) if detail != "" else "")
+	else:
+		_fail += 1
+		print("[FAIL] ", label, ("  " + detail) if detail != "" else "")
+
 func _find_by_class(node: Node, cls: String) -> Node:
 	if node.is_class(cls):
 		return node
@@ -177,8 +188,11 @@ func _run() -> void:
 		quit(1)
 		return
 
-	# 2) 重设 mock 云端：槽位 0 一份「云端档」
-	var reset: Dictionary = await _http(HTTPClient.METHOD_POST, mock + "/mock/reset", {
+	# 2) 重设 mock 云端：槽位 0 一份「云端档」（CLOUD_EMPTY=1 → 云端没有任何存档，
+	#    用于验证「登录已有账号但云端为空 → 直接保留当前进度并上传」这条分支）
+	var cloud_empty := OS.get_environment("CLOUD_EMPTY") == "1"
+	var reset: Dictionary = await _http(HTTPClient.METHOD_POST, mock + "/mock/reset",
+		{"cloud": {}} if cloud_empty else {
 		"cloud": {"0": {
 			"save_version": 1, "timestamp": cloud_ts, "slot": 0,
 			"case_id": "case_cloud", "scene_id": "scene_cloud_only_marker", "difficulty": 2,
@@ -256,10 +270,42 @@ func _run() -> void:
 		if dlg != null:
 			break
 	print("DIALOG appeared=", dlg != null, " after_frames=", frames)
-	await _snap("dialog_shown")
+	var dlg_snap: Dictionary = await _snap("dialog_shown")
+
+	# ---- 对话框弹出前必须零副作用 ----
+	var posts_before := 0
+	for c in dlg_snap.get("calls", []):
+		if str(c).contains("POST /api/saves"):
+			posts_before += 1
+	var expect_local0 := "" if not plant_local else "case_local_previous"
+	# CLOUD_EMPTY=1 时没有对话框、也不该有对话框：登录即保存当前进度是预期行为，
+	# 这三条「对话框前零副作用」断言只在云端有档（会弹二选一）时才有意义。
+	if not cloud_empty:
+		_check(posts_before == 0, "对话框弹出前没有任何 POST /api/saves", "posts=" + str(posts_before))
+		_check(str(dlg_snap.get("mem_case", "")) == "case_local_current",
+			"对话框弹出前内存进度未被改写", "mem_case=" + str(dlg_snap.get("mem_case", "")))
+		_check(str(dlg_snap.get("local_slot0", {}).get("case_id", "")) == expect_local0,
+			"对话框弹出前本地槽位 0 未被改写", JSON.stringify(dlg_snap.get("local_slot0", {})))
 
 	if dlg == null:
 		print("NO_DIALOG（云端为空或登录失败，分支无法执行）")
+		if cloud_empty:
+			# 云端无档：不该弹二选一，应直接把本局当前进度存进账号
+			for i in 240:
+				await process_frame
+			await create_timer(0.5).timeout
+			var empty_final: Dictionary = await _snap("final")
+			var ec: Array = []
+			for u in empty_final.get("uploads", []):
+				if u is Dictionary:
+					ec.append(str(u.get("case_id", "")))
+			_check(ec.has("case_local_current"), "云端为空：登录后直接上传本局当前进度", "uploads=" + str(ec))
+			_check(str(empty_final.get("mem_case", "")) == "case_local_current",
+				"云端为空：内存进度未被改写", "mem_case=" + str(empty_final.get("mem_case", "")))
+			print("ASSERT pass=", _pass, " fail=", _fail)
+			await _cleanup(session_path, had_session, session_backup, ns, stub, panel)
+			quit(0 if _fail == 0 else 3)
+			return
 		await _cleanup(session_path, had_session, session_backup, ns, stub, panel)
 		quit(2)
 		return
@@ -289,6 +335,37 @@ func _run() -> void:
 	print("RESULT branch=", branch, " mem_case=", final.get("mem_case", ""),
 		" cloud=", JSON.stringify(final.get("cloud", {})),
 		" uploads=", JSON.stringify(final.get("uploads", [])))
+
+	# ---- 分支结果断言 ----
+	var up_cases: Array = []
+	for u in final.get("uploads", []):
+		if u is Dictionary:
+			up_cases.append(str(u.get("case_id", "")))
+	var cloud_after: Dictionary = final.get("cloud", {})
+	var cloud_slot0 := str(cloud_after.get("0", {}).get("case_id", ""))
+	match branch:
+		"cloud":
+			var got_slot := false
+			for c in final.get("calls", []):
+				if str(c).contains("GET /api/saves/slot/"):
+					got_slot = true
+			_check(got_slot, "载入云端进度：真的发起了 GET /api/saves/slot/N", "")
+			_check(str(final.get("mem_case", "")) == "case_cloud",
+				"载入云端进度：内存变成云端档", "mem_case=" + str(final.get("mem_case", "")))
+			_check(cloud_slot0 == "case_cloud", "载入云端进度：云端未被改写", JSON.stringify(cloud_after))
+		"local":
+			_check(up_cases.has("case_local_current"),
+				"保留当前进度：上传的是真正的当前进度 case_local_current", "uploads=" + str(up_cases))
+			_check(cloud_slot0 == "case_cloud", "保留当前进度：云端槽位 0 未被覆盖", JSON.stringify(cloud_after))
+		"cancel":
+			_check(cloud_after.size() == 1 and cloud_slot0 == "case_cloud",
+				"稍后再说：云端未动", JSON.stringify(cloud_after))
+			_check(up_cases.is_empty(), "稍后再说：没有任何上传", str(up_cases))
+			_check(str(final.get("mem_case", "")) == "case_local_current",
+				"稍后再说：内存进度未动", "mem_case=" + str(final.get("mem_case", "")))
+			_check(str(final.get("local_slot0", {}).get("case_id", "")) == expect_local0,
+				"稍后再说：本地槽位 0 未动", JSON.stringify(final.get("local_slot0", {})))
+	print("ASSERT pass=", _pass, " fail=", _fail)
 
 	await _cleanup(session_path, had_session, session_backup, ns, stub, panel)
 	quit(0)

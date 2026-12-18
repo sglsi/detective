@@ -226,10 +226,24 @@ func _sync_from_server_deferred() -> void:
 func _on_auth_changed(_old: int, new_state: int) -> void:
 	if new_state != AuthManager.AuthState.LOGGED_IN:
 		return
-	# 登录成功即强制裁决一次云端/本地谁权威：不依赖 is_online 缓存值，
-	# sync_from_server(true) 会先真正探测再比较时间戳（云端新则覆盖本地、本地新则上传）。
+	# 有活跃进度时禁止自动裁决：登录信号链里跑 sync_from_server(true) 会抢在
+	# AuthPanel 的二选一对话框之前改写本地槽位（本地较新时还会上传覆盖云端同槽，
+	# 云端无 .bak 不可恢复）。此时改由 UI 层在玩家选完后显式调用。
+	if has_active_progress():
+		return
+	# 无活跃进度（主菜单登录）：保持原有行为，登录成功即强制裁决一次云端/本地谁权威。
+	# 不依赖 is_online 缓存值，sync_from_server(true) 会先真正探测再比较时间戳。
 	# await 只让出帧，不阻塞登录流程的 UI。
 	await sync_from_server(true)
+
+## 是否存在「尚未落到账号里」的活跃进度：正在某个案件场景里玩（该场景提供 _do_save），
+## 或已进入案件。用于决定登录成功时能否自动同步——有活跃进度就必须先让玩家选。
+func has_active_progress() -> bool:
+	if GameManager and not str(GameManager.current_case_id).strip_edges().is_empty():
+		return true
+	var tree := get_tree()
+	var scene: Node = tree.current_scene if tree else null
+	return scene != null and scene.has_method("_do_save")
 
 func _on_connectivity_changed(online: bool) -> void:
 	if not online:
@@ -491,6 +505,16 @@ func load_slot(slot: int) -> bool:
 		return true
 	no_save_found.emit()
 	return false
+
+## 以云端为准载入某槽位：跳过本地缓存，直接拉云端并落地（覆盖本地前旧档进 .bak）。
+## 供登录时玩家明确选择「载入云端进度」用 —— load_slot() 是本地优先，本地有同槽
+## 文件时根本不会请求云端，拿到的可能是本机旧副本。
+func load_slot_from_cloud(slot: int) -> bool:
+	if is_guest_blocked():
+		return false
+	if slot < 0 or slot >= SLOT_COUNT:
+		return false
+	return await _restore_slot_from_server(slot)
 
 ## 拉取云端某槽位的完整存档（失败返回空字典）
 func _fetch_slot_from_server(slot: int) -> Dictionary:

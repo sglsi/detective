@@ -313,7 +313,7 @@ func _ask_cloud_or_local(scene: Node, cloud: Array) -> void:
 			_keep_local_progress(scene))
 	dlg.canceled.connect(func():
 		dlg.queue_free()
-		_show_result_and_close("✅ 登录成功：云端与本机进度均已保留，未做改动"))
+		_show_result_and_close("✅ 登录成功。存档暂未变动，可在读档面板选择要用的进度"))
 	add_child(dlg)
 	dlg.popup_centered()
 
@@ -322,8 +322,11 @@ func _load_cloud_progress(meta: Dictionary) -> void:
 	var scene_id := str(meta.get("scene_id", ""))
 	if GameManager:
 		GameManager.current_slot = slot
-	var ok: bool = await SaveManager.load_slot(slot)
-	_show_result_and_close("✅ 已载入云端进度" if ok else "云端进度载入失败，请稍后重试")
+	# 必须真去云端取：load_slot() 是本地优先，本地有同槽文件时会直接读本机旧副本。
+	# 拉取失败与「云端没有这份档」在当前 API 里不可区分（_fetch_slot_from_server 把
+	# 错误折叠成 {}），统一提示重试，不假装已载入。
+	var ok: bool = await SaveManager.load_slot_from_cloud(slot)
+	_show_result_and_close("✅ 已载入云端进度" if ok else "未能从云端读取存档，请稍后重试")
 	if ok and scene_id != "":
 		var path := "res://scenes/" + scene_id + ".tscn"
 		if ResourceLoader.exists(path) and SceneLoader:
@@ -331,6 +334,9 @@ func _load_cloud_progress(meta: Dictionary) -> void:
 
 func _keep_local_progress(scene: Node) -> void:
 	var suffix := await _save_current(scene)
+	# 玩家已选定「保留当前进度」：此时再显式同步，把账号其余槽位补进本地缓存
+	if SaveManager and APIManager and APIManager.is_online and APIManager.has_auth_token():
+		await SaveManager.sync_from_server(true)
 	_show_result_and_close("✅ 登录成功" + suffix)
 
 func _show_result_and_close(msg: String) -> void:

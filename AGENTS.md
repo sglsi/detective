@@ -1225,7 +1225,7 @@ $G --headless --script res://tools/t_guest_gate.gd   # 哨兵 GUEST_GATE_OK
 
 **测试预期变更（产品规则驱动，非为过 CI 改断言）**：`tools/p5_save_load_test.gd` 原先 `gm.is_guest = true` 下存档（当时游客可存），现已建立登录身份并 `local_only_once` 只存本机——游客门禁由 `t_guest_gate.gd` 专测。
 
-## 登录「云端/当前」二选一实测 + 登录时序缺陷（2026-12-17，**缺陷未修，待确认**）
+## 登录「云端/当前」二选一实测 + 登录时序缺陷（2026-12-17 实测，2026-12-18 已修复）
 
 **测试方式**：零生产库写入 —— 本地 mock 后端（`/api/auth/login`、`/api/auth/me`、`/api/saves`、`/api/saves/slot/N`、`/api/progress`，含 `/mock/reset`、`/mock/state` 控制面记录**每个请求**与云端当前内容），探针 `tools/t_probe_login_choice.gd` 把 `APIManager.base_url` 指过去，用真实 `AuthManager.login()` 走完整信号链，再按分支按真实按钮/`custom_action`/`canceled` 触发。零真实后端调用、零 `game_saves` 写入。
 
@@ -1244,6 +1244,20 @@ $G --headless --script res://tools/t_guest_gate.gd   # 哨兵 GUEST_GATE_OK
 **缺陷 2（P1，语义）「载入云端进度」不保证真的读云端**：`auth_panel.gd:325` 用 `SaveManager.load_slot(slot)`，而 `save_manager.gd:486-487` 本地优先 → 本地有同槽文件就直接读本机副本，提示仍写「✅ 已载入云端进度」。最小修复：`_load_cloud_progress` 改走 `SaveManager._fetch_slot_from_server(slot)` → 非空再 `_write_slot_file` + `_restore_from_dict`；或给 `load_slot` 加 `prefer_server`。
 
 **缺陷 3（P2，文案）**`auth_panel.gd:316` cancel 文案「云端与本机进度均已保留，未做改动」与事实不符（见上表第三行）。
+
+**修复（2026-12-18，三个缺陷全修）**：
+- **登录成功不再动数据，只发信号**：`save_manager.gd` 新增 `has_active_progress()`（`GameManager.current_case_id` 非空 或 `current_scene` 有 `_do_save`）；`save_manager._on_auth_changed` 与 `game_manager._on_auth_changed` 都加了这道闸门——**有活跃进度 → 不自动 sync、不自动 `load_game()`**，由 AuthPanel 玩家选完后显式触发；**无活跃进度（主菜单登录）→ 保持原行为**（自动 sync + `load_game()`，`_show_start_panel()` 的 `sync_from_server()` 也照旧）。
+- **「载入云端进度」真读云端**：`save_manager.gd` 新增 `load_slot_from_cloud(slot)`（= 跳过本地缓存直接 `_restore_slot_from_server`），`auth_panel._load_cloud_progress` 改用它；失败提示改为「未能从云端读取存档，请稍后重试」（`_fetch_slot_from_server` 把错误折叠成 `{}`，与「云端没有」不可区分，故统一文案）。
+- **「保留当前进度」后显式 `sync_from_server(true)`**，把账号其余槽位补进本地缓存；**「稍后再说」不再触发任何同步**，文案改为「✅ 登录成功。存档暂未变动，可在读档面板选择要用的进度」。
+- **全量排查过的隐式路径**（除上述两处外均为既有的按需/非登录触发，保留）：`save_manager.gd` 启动 `_sync_from_server_deferred`、`_on_connectivity_changed`（网络恢复）、`main_menu._show_start_panel`（仅主菜单，无活跃进度）、`detective_scene._do_load`/`side_panel`/`main_menu` 的 `load_slot`（都是玩家点读档）。`auth_manager` 的 session 恢复不 emit `auth_state_changed`，不触发同步。
+
+**修复后实测（`tools/t_probe_login_choice.gd` 带断言 + 新增 `tools/t_probe_menu_login.gd`）**：
+- 对话框弹出前：`POST /api/saves` = 0、`mem_case=case_local_current` 未改写、本地槽位 0 未改写（本地较新/较旧两种时序都测）
+- 载入云端：发起 `GET /api/saves/slot/N`，内存 → `case_cloud`，云端未被改写（本地较新时也是真读云端，不再读本机副本）
+- 保留当前：上传 `case_local_current`（槽位 1），云端槽位 0 保留
+- 稍后再说：云端 / 本地 / 内存三者全未动
+- 主菜单登录回归（无活跃进度、本机缓存为空）：`GET /api/saves/slot/0` → 云端档写回本地缓存 + 内存，`posts=0`
+- `t_guest_gate.gd` 46/46，CI 31 通过 / 1 跳过 / 0 失败
 
 **复现**：
 ```bash

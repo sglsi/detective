@@ -66,8 +66,11 @@ func _on_auth_changed(_old: int, new_state: int) -> void:
 	# 认证状态变化影响存档策略
 	if new_state == AuthManager.AuthState.LOGGED_IN:
 		is_guest = false
-		# 登录成功后自动同步云端数据
-		_sync_cloud_data()
+		# 有活跃进度时不得自动读档：load_game() 会把内存里正在玩的进度换成账号旧档，
+		# 玩家随后选「保留当前进度」存下去的就是被换掉的旧档（且无副本可恢复）。
+		# 读档改由 AuthPanel 的二选一显式完成；无活跃进度（主菜单登录）保持原行为。
+		if SaveManager == null or not SaveManager.has_active_progress():
+			_sync_cloud_data()
 	elif new_state == AuthManager.AuthState.GUEST:
 		is_guest = true
 
