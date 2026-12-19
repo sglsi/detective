@@ -29,16 +29,22 @@ app.use(cors({
 app.use(morgan('dev'));
 app.use(express.json({ limit: '1mb' }));
 
-// 速率限制
+// 只信任最近一跳代理（容器内的 proxy_server.py）：req.ip 取 X-Forwarded-For 的最后一跳，
+// 否则 Web 端所有玩家在限流器眼里都是 127.0.0.1，共享同一个 200/15min 预算。
+// 必须是 1 而不是 true —— true 会让客户端自带的 X-Forwarded-For 被采信，限流可直接绕过。
+app.set('trust proxy', 1);
+
+// 速率限制（/api/health 不消耗预算：客户端 30s 一次的连通性探测不该把玩家预算吃光，
+// 因此健康检查路由挂在限流器之前）
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15分钟
   max: 200,                  // 最多200次请求
   message: { error: '请求过于频繁，请稍后再试' },
 });
+app.use('/api/health', healthRoutes);
 app.use('/api/', limiter);
 
 // ===== 路由 =====
-app.use('/api/health', healthRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/saves', saveRoutes);
 app.use('/api/progress', progressRoutes);

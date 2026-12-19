@@ -1268,3 +1268,36 @@ MOCK_URL=http://127.0.0.1:5399 GATE_BRANCH=cancel CLOUD_TS=1797470000 LOCAL_TS=1
 # GATE_BRANCH=cloud|local|cancel；LOCAL_SLOT0=absent 验证「本地缺失 → 真从云端拉回」
 ```
 探针自带清理（还原 `user://session.json`、删除自己造的 `user://saves/mock_user_a`）。
+
+## 跨槽位覆盖 / 限流被代理折叠 / 登出不清内存态（2026-12-19）
+
+三项彼此独立的数据安全修复，改动前备份在 `backups/slot_ratelimit_logout_20261219_102058/`（已 gitignore）。
+
+**1. 跨槽位覆盖（`autoload/save_manager.gd:270-276`）**
+- `save_game()` 原先硬写 `save_to_slot(0)` → 从槽位 1/2 读档继续玩时，退出前保存 / 徽章持久化（`badge_system._persist`）/ 网络恢复同步（`game_manager._sync_cloud_save`）/ `side_panel` 兜底保存都会静默覆盖槽位 0 的另一条进度线（云端 `UNIQUE(user_id,slot)` 同样被覆盖）。
+- 现在：`GameManager.current_slot` 合法（0..SLOT_COUNT-1）就用它，否则 `pick_auto_slot()`。四处调用方全部经 `save_game()`，无需各自改。
+- 回归：`tools/t_save_slot_target.gd`（17 断言，哨兵 `SAVE_SLOT_TARGET_OK`）：槽位 1 读档→退出前保存/徽章持久化→写槽位 1 且槽位 0 文件原文一字未变；`current_slot` 非法→`pick_auto_slot()`；`current_slot=0` 旧行为不变。
+- **踩坑**：探针必须清 `APIManager.auth_token/guest_id/is_online` 并把 `base_url` 指不可达地址。只靠 `local_only_once=true` 不够——它一次性消费，后续 `save_game()` 会用设备派生 `guest_id` 上传，曾误写真实库 3 行（已按精确条件 DELETE 清理，基线恢复 5 行/1 guest）。
+
+**4. 限流被代理折叠（`backend/src/server.js:35,44`、`proxy_server.py:119-122`）**
+- 原先全局限流 200/15min 按来源 IP 计数，而 proxy 不传 XFF、后端也没 `trust proxy` → 所有 Web 玩家共享 `127.0.0.1` 一个桶，加上客户端 30s 一次健康探测，几人同时在线就把预算吃光。
+- 现在：`proxy_server.py` `_proxy()` **覆盖式**设置 `X-Forwarded-For: self.client_address[0]`（覆盖客户端自带值，防伪造换桶）；`server.js` 加 `app.set('trust proxy', 1)`（**只能是 1**，设 `true` 会 ERR_ERL_PERMISSIVE_TRUST_PROXY 且可伪造绕过）；`/api/health` 路由移到限流器之前，不消耗预算。
+- 实测（后端 3111 local sqlite + proxy 5091）：经代理 205 次每次伪造不同 XFF → 放行 200、第 201 次起 429（伪造无效）；XFF=203.0.113.7 第 201 次 429，XFF=198.51.100.9 另起桶 5 次全放行；127.0.0.1 桶打满后 `/api/health` 50 次全 200 且 `/api/saves` 仍 429；后端日志无 trust proxy / ERR_ERL 告警。
+- 现状说明：后端 `app.listen(PORT, '0.0.0.0')` 监听 3000，平台只对外暴露 5000；若前面再加 CDN/网关，`self.client_address[0]` 会变成网关 IP 又退回共享桶，届时需按实际跳数调 `trust proxy` 并改用可信头取真实 IP。
+
+**3. 登出 / 会话失效不清内存态（`auth_manager.gd:123,389`、`game_manager.gd:280-317`）**
+- `GameManager.clear_save()` 从「只清 `scene_state`」扩成清空全部内存态进度，逐项清单：
+  - GameManager：`scene_state / current_case_id / current_scene_id / current_slot / completed_milestones / game_start_time / has_existing_save`
+  - StarRatingSystem `reset()`（chains / case_branch_log / 三维分 / badges / competitive_score）
+  - ClueSystem `clear_collected()`（collected_clues / case_wall_state）+ `restore_clue_states({})`（discovered_clues / clue_count）
+  - KnowledgeBaseSystem `reset_progress()`（新增：notes / favorites；**不调 `reset_to_baseline()`** —— 它是「丢弃远端同步态回落到内置基线」，与账号进度无关且会触发远端域重拉）
+  - DialogueProgress `restore_dialogue_progress({})`、MapManager `restore_unlocked_locations([])`
+  - CaseManager `reset_progress()`（新增：current_case / case_progress / unlocked_locations / completed_milestones）
+  - BadgeSystem `reset()`、EndingSystem `restore_endings({})`、ProgressSystem `restore_progress({})`、TimelineSystem `restore_timeline({})`
+  - ToolSystem `reset_state()`（新增：unlocked_tools 回 `DEFAULT_UNLOCKED`、selected_tool 清空；`combinations` 是静态规则表不动）
+  - DifficultyManager `reset_to_default()`（新增：按 `SettingsManager.default_difficulty` 重设并清动态提示计数）
+- **用户设置不动**：`SettingsManager`（音量/语言/`default_difficulty` 等）完全不被触碰，登出后难度只是回到用户偏好的默认值。
+- `logout()` 无条件 `clear_save()`；`handle_auth_expired()` 在**无活跃进度**（`SaveManager.has_active_progress()` 为假，典型是启动期陈旧令牌）时清空，**正在场景里玩时不清**——令牌过期不等于放弃这一局，此刻清空会当场抹掉未保存进度；换号由登录二选一对话框把关。如需一律清空，去掉 `auth_manager.gd:123` 那层 if 即可。
+- **顺带修掉一个真缺陷**：`clue_system.gd:134` `clue_count = discovered_clues.size()` 原在 for 循环体内 → `restore_clue_states({})`（清空 / 读一份无线索存档）不归零，`clue_count` 残留旧值。已移到循环外。
+- 回归：`tools/t_logout_reset.gd`（90 断言，哨兵 `LOGOUT_RESET_OK`）：A 种满 13 个 autoload → logout → 逐字段清零；B new_game → `_build_save_data()` payload 无 A 残留且 JSON 全文不含 A 标记；3a 主菜单失效清空 / 3b 场景中失效保留、随后 logout 清空；`master_volume` 与 `default_difficulty` 未被误清。
+- 回归组合：`t_guest_gate.gd` 46/46、`t_probe_login_choice.gd` 七组场景（cloud/local/cancel × 本地较新、本地缺失、云端为空）、`t_probe_menu_login.gd` 4/4、`t_save_slot_target.gd` 17/17、CI 31 通过 / 1 跳过 / 0 失败、云端 `game_saves` 保持 5 行 / 1 guest / latest 2026-12-15。

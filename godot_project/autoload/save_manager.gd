@@ -262,9 +262,18 @@ func _on_connectivity_changed(online: bool) -> void:
 ## 设计：本地缓存文件（user://save_game.json）是会话内读档的权威来源，
 ## 每次存档都先写本地；注册用户在线时再同步到云端（云端异常不影响本地已存）。
 ## 这样无论网络/后端如何波动，存档→读档一定闭环（符合「存/读档是通用功能」原则）。
-## 默认存档（无槽位参数）写入槽位 0，保持旧调用方兼容
+## 默认存档入口（无槽位参数）：写**当前活跃槽位**，不硬编码槽位 0。
+## 玩家从槽位 1/2 读档继续玩时（_restore_from_dict 已回写 current_slot），
+## 退出前保存 / 徽章持久化 / 网络恢复同步都走这里；硬写 0 会静默覆盖
+## 另一条进度线（本地槽位与云端 UNIQUE(user_id,slot) 一起被覆盖）。
+## current_slot 非法才回退自动选槽；新开游戏默认 current_slot=0，与旧行为一致。
 func save_game() -> Dictionary:
-	return await save_to_slot(0)
+	var slot := 0
+	if GameManager and GameManager.current_slot >= 0 and GameManager.current_slot < SLOT_COUNT:
+		slot = GameManager.current_slot
+	else:
+		slot = pick_auto_slot()
+	return await save_to_slot(slot)
 
 ## 保存到指定槽位（0..SLOT_COUNT-1）。本地槽位文件为权威；有身份时再镜像云端。
 ## 返回结构（所有保存路径一致）：

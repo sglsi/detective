@@ -83,8 +83,12 @@ var auto_reveal_clues: bool = false
 
 
 func _ready() -> void:
-	# 自举：优先应用设置面板的「默认难度」（SettingsManager 在其前 ready），
-	# 未设时回落声明默认 NORMAL。读档路径由存档 difficulty 字段另行覆盖，不在此处理。
+	reset_to_default()
+
+
+## 回到用户设置的默认难度并清空动态提示状态（启动 / 新游戏 / 登出时调用）。
+## 只读 SettingsManager 的偏好，不改动它——用户设置不随账号或登出变化。
+func reset_to_default() -> void:
 	var preset := Difficulty.NORMAL
 	if SettingsManager and SettingsManager.get_setting("default_difficulty") != null:
 		preset = clampi(int(SettingsManager.get_setting("default_difficulty")), 0, int(Difficulty.HARD))

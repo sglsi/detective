@@ -131,7 +131,7 @@ func restore_clue_states(states: Dictionary) -> void:
 		cd.id = clue_id
 		cd.state = int(states[clue_id])
 		discovered_clues[clue_id] = cd
-		clue_count = discovered_clues.size()
+	clue_count = discovered_clues.size()   # 循环外：传空字典（清空/无线索存档）也要归零
 
 # ============ 通用「已收集线索」登记（场景无关 · 存/读档单一真相源）============
 # 与上面的目录/发现态（Catalog / Discovered）解耦：这里登记的是「玩家在场景中

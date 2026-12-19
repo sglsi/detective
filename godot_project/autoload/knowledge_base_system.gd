@@ -457,6 +457,12 @@ func restore_favorites(data: Array) -> void:
 	if typeof(data) == TYPE_ARRAY:
 		favorites = data.duplicate()
 
+## 清空玩家在知识库上的进度（笔记 / 收藏）。词条本体是公共参考数据，不随账号清空；
+## reset_to_baseline() 是「丢弃远端同步态回落到内置基线」，与账号进度无关，不在此调用。
+func reset_progress() -> void:
+	restore_notes([])
+	restore_favorites([])
+
 ## ---------- 工具 ----------
 
 func _summary(e: Dictionary) -> String:

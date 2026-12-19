@@ -275,9 +275,41 @@ func do_load(slot: int = -1) -> Dictionary:
 		return scene_state.duplicate()
 	return {}
 
-## 清除存档状态（新游戏时调用）
+## 清除全部内存态进度（新游戏 / 登出 / 会话失效时调用）。
+## 只清玩家进度；SettingsManager 里的用户设置（音量、语言、默认难度等）不动。
 func clear_save() -> void:
 	scene_state.clear()
+	current_case_id = ""
+	current_scene_id = ""
+	current_slot = 0
+	completed_milestones.clear()
+	game_start_time = 0
+	has_existing_save = false
+	if StarRatingSystem:
+		StarRatingSystem.reset()
+	if ClueSystem:
+		ClueSystem.clear_collected()
+		ClueSystem.restore_clue_states({})
+	if KnowledgeBaseSystem:
+		KnowledgeBaseSystem.reset_progress()
+	if DialogueProgress:
+		DialogueProgress.restore_dialogue_progress({})
+	if MapManager:
+		MapManager.restore_unlocked_locations([])
+	if CaseManager:
+		CaseManager.reset_progress()
+	if BadgeSystem:
+		BadgeSystem.reset()
+	if EndingSystem:
+		EndingSystem.restore_endings({})
+	if ProgressSystem:
+		ProgressSystem.restore_progress({})
+	if TimelineSystem:
+		TimelineSystem.restore_timeline({})
+	if ToolSystem:
+		ToolSystem.reset_state()
+	if DifficultyManager:
+		DifficultyManager.reset_to_default()
 
 # ============ 辅助 ============
 

@@ -16,7 +16,8 @@ const TOOLS := {
 }
 
 # 初始解锁（与 08 文档一致：放大镜/卷尺/黄页 + 手铐/绳索）
-var unlocked_tools: Array = ["magnifier", "tape", "directory", "handcuffs", "rope"]
+const DEFAULT_UNLOCKED := ["magnifier", "tape", "directory", "handcuffs", "rope"]
+var unlocked_tools: Array = DEFAULT_UNLOCKED.duplicate()
 var selected_tool: String = ""
 # 组合规则：键 "tool+target" -> 发现结果文本（seed，可由案件数据 register_case_combinations 扩充）
 var combinations: Dictionary = {}
@@ -131,3 +132,9 @@ func restore_state(data: Dictionary) -> void:
 			unlocked_tools = data["unlocked"].duplicate()
 		if data.has("selected"):
 			selected_tool = data["selected"]
+
+## 重置工具进度（新游戏 / 登出）：解锁清单回到初始值并取消选中。
+## combinations 是静态组合规则表（seed + 案件规则），不是玩家进度，不动。
+func reset_state() -> void:
+	unlocked_tools = DEFAULT_UNLOCKED.duplicate()
+	selected_tool = ""

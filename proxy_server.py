@@ -115,6 +115,12 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             if val:
                 req.add_header(hdr, val)
 
+        # 真实客户端 IP：后端已设 trust proxy=1（只信最近一跳，即本代理），
+        # 取 X-Forwarded-For 最后一跳。**覆盖**客户端自带的 XFF —— 否则任何人
+        # 伪造一个随机 XFF 就能每次换一个限流桶，200/15min 形同虚设。
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        req.add_header("X-Forwarded-For", client_ip)
+
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 body = resp.read()

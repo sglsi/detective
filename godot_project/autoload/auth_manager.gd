@@ -116,6 +116,11 @@ func handle_auth_expired() -> void:
 		user_data.clear()
 		if GameManager:
 			GameManager.is_guest = true
+			# 清掉上一个账号的内存态进度，避免降级为游客后接着玩、换号登录时把它的
+			# 星级/线索/笔记/徽章写进新存档。正在场景里玩时不清：令牌过期不等于放弃
+			# 这一局，此刻清空会当场抹掉未保存的进度；换号仍有登录二选一对话框把关。
+			if SaveManager == null or not SaveManager.has_active_progress():
+				GameManager.clear_save()
 		_clear_session()
 		auth_state_changed.emit(AuthState.LOGGED_IN, current_auth_state)
 		print("[AuthManager] 登录状态已失效（令牌被服务端拒绝），已降级为游客")
@@ -381,6 +386,7 @@ func logout() -> void:
 	_clear_session()  # 主动退出登录：清除记住的会话（但 accounts.json 中的账号本身绝不删除）
 	if GameManager:
 		GameManager.is_guest = true
+		GameManager.clear_save()   # 主动登出：连同内存态进度一起清空，换号不串档
 	
 	if APIManager:
 		APIManager.clear_auth()

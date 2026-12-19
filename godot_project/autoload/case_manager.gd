@@ -61,3 +61,10 @@ func set_scene(scene_id: String) -> void:
 
 func get_available_locations() -> Array:
 	return unlocked_locations
+
+## 清空案件运行时进度（新游戏 / 登出 / 会话失效）
+func reset_progress() -> void:
+	current_case = {}
+	case_progress = {}
+	unlocked_locations = []
+	completed_milestones = []
