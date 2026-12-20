@@ -26,6 +26,9 @@ func check(cond: bool, msg: String) -> void:
 
 func _run() -> void:
 	var sm = root.get_node_or_null("/root/SettingsManager")
+	# 本探针会把 default_difficulty 改成 HARD 验证持久化；结束时必须还原，
+	# 否则 user://settings.cfg 残留 HARD 会让后续测试（如 test_badge_system 的「无提示大师」）误判
+	var orig_def_diff: int = int(sm.get_setting("default_difficulty")) if sm else 1
 	if sm == null:
 		failures.append("SettingsManager 单例缺失")
 	else:
@@ -121,14 +124,12 @@ func _run() -> void:
 			check(sp3._exit_confirm == null, "取消 → 弹窗关闭，面板仍在")
 			check(is_instance_valid(sp3), "取消 → 面板未退出")
 		check(sp3.has_method("_exit_with_save"), "存档路径方法 _exit_with_save 存在（已登录先存再退）")
-		# 分支判定：有身份（账号）→ 存档再退；游客有稳定身份（云端存档）→ 同样存档不丢进度
+		# 分支判定：登录用户 → 存档再退；游客一律不存档（产品规则：游客不存档，退出弹确认丢进度提示）
 		if auth:
 			auth.current_auth_state = auth.AuthState.LOGGED_IN
 			check(sp3._can_autosave(), "已登录 → _can_autosave=true（退出先存档）")
 			auth.current_auth_state = auth.AuthState.GUEST
-			var api: Node = root.get_node_or_null("/root/APIManager")
-			var has_ident: bool = api != null and bool(api.call("has_identity"))
-			check(sp3._can_autosave() == has_ident, "游客态 _can_autosave 与 APIManager.has_identity() 一致（=%s，游客有云端存档也走存档分支）" % str(has_ident))
+			check(not sp3._can_autosave(), "游客态 _can_autosave=false（游客不存档，走确认丢进度分支）")
 		sp3.queue_free()
 		await process_frame
 
@@ -140,6 +141,12 @@ func _run() -> void:
 		var sl = root.get_node_or_null("/root/SceneLoader")
 		check(sl != null, "SceneLoader 就绪（返回主菜单依赖）")
 		check(sl.has_method("transition_to"), "SceneLoader.transition_to 可用")
+
+	if sm:
+		sm.set_setting("default_difficulty", orig_def_diff)
+		var dm = root.get_node_or_null("/root/DifficultyManager")
+		if dm and dm.has_method("reset_to_default"):
+			dm.reset_to_default()
 
 	if failures.is_empty():
 		print("SETTINGS_PROBE_OK")

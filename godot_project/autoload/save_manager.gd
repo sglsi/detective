@@ -30,8 +30,41 @@ const STATUS_BLOCKED := "blocked"            # 无可保存进度 / 无效槽位
 var save_data: Dictionary = {}
 var save_version: int = 1
 var last_save_timestamp: int = 0
+## 最近一次读/写的存档所对应的服务端权威时间（ISO，来自后端 updated_at）。
+## 冲突裁决只认它，不认本机时钟。
+var last_server_updated_at: String = ""
 var last_save_id: String = ""
 var last_save_slot: int = 0
+
+## 把服务端 ISO 时间（"2026-12-19T10:40:06.716Z" / "…+00:00"）解析成 UTC 毫秒；失败返回 0。
+static func server_time_ms(iso: String) -> int:
+	var s := iso.strip_edges()
+	if s.length() < 19:
+		return 0
+	var secs := int(Time.get_unix_time_from_datetime_string(s.substr(0, 19)))
+	var ms := 0
+	if s.length() > 20 and s[19] == ".":
+		var frac := ""
+		var i := 20
+		while i < s.length() and s[i] >= "0" and s[i] <= "9":
+			frac += s[i]
+			i += 1
+		ms = int((frac + "000").substr(0, 3))
+	if not s.ends_with("Z"):
+		var tz := s.find("+", 19)
+		if tz < 0:
+			tz = s.find("-", 19)
+		if tz > 0:
+			var sign := 1 if s[tz] == "+" else -1
+			var hh := int(s.substr(tz + 1, 2))
+			var mm := int(s.substr(tz + 4, 2)) if s.length() >= tz + 6 else 0
+			secs -= sign * (hh * 3600 + mm * 60)
+	return secs * 1000 + ms
+
+## 展示/排序用的时间（秒）：优先服务端权威时间，老档（无服务端时间）回退客户端 timestamp。
+static func effective_timestamp(meta: Dictionary) -> int:
+	var st := int(meta.get("server_timestamp", 0))
+	return st if st > 0 else int(meta.get("timestamp", 0))
 
 ## 最近一次「从备份恢复」的提示文案（探针断言 / UI 复用的唯一真相源）
 var last_backup_restore_message: String = ""
@@ -49,6 +82,18 @@ const SLOT_FILE_PREFIX: String = "slot_"
 const SYNC_THROTTLE_SEC: int = 10
 var _last_sync_time: int = 0
 var _syncing: bool = false
+
+# ============ 自动存档（受设置开关 + 节流控制） ============
+## 同一会话内两次自动存档至少间隔（秒）：限流预算 200 次/15min，60s 一次最多 15 次/15min
+const AUTO_SAVE_THROTTLE_SEC: int = 60
+## 巡检间隔（秒）：任何进度变化（线索/星级/笔记/推理墙/转场）最迟一个周期内落盘
+const AUTO_SAVE_POLL_SEC: float = 30.0
+var _last_auto_save_at: int = 0
+var _last_auto_save_sig: String = ""
+var _auto_save_running: bool = false
+var _auto_save_timer: Timer
+## Web 端 JS 回调必须由脚本持有引用，否则会被回收（类型不写 JavaScriptObject：非 Web 构建无此类）
+var _web_flush_callback = null
 
 # ============ 游客门禁（产品规则：游客不允许存档） ============
 # 游客存档会让玩家产生「进度已保存」的错觉（换设备/清缓存即丢），故产品上禁止存档以鼓励注册。
@@ -149,14 +194,18 @@ func get_slot_meta(slot: int) -> Dictionary:
 	# 游客没有存档空间：历史 saves/guest/ 残留文件与云端 kind=guest 行一律不迁移不删除（数据保护），
 	# 但界面上必须「不存在」——否则游客会看到并读回旧档，与「游客不允许存档」的产品规则冲突。
 	if is_guest_blocked():
-		return {"slot": slot, "exists": false, "timestamp": 0, "scene_id": "", "case_id": "", "difficulty": 0, "label": ""}
+		return {"slot": slot, "exists": false, "timestamp": 0, "scene_id": "", "case_id": "", "difficulty": 0, "label": "", "server_updated_at": "", "server_timestamp": 0, "local_dirty": false}
 	var json := _read_slot_payload(slot)
 	if json.is_empty():
-		return {"slot": slot, "exists": false, "timestamp": 0, "scene_id": "", "case_id": "", "difficulty": 0, "label": ""}
+		return {"slot": slot, "exists": false, "timestamp": 0, "scene_id": "", "case_id": "", "difficulty": 0, "label": "", "server_updated_at": "", "server_timestamp": 0, "local_dirty": false}
+	var su := str(json.get("server_updated_at", ""))
 	return {
 		"slot": slot,
 		"exists": true,
 		"timestamp": json.get("timestamp", 0),
+		"server_updated_at": su,
+		"server_timestamp": int(server_time_ms(su) / 1000),
+		"local_dirty": bool(json.get("local_dirty", false)),
 		"scene_id": json.get("scene_id", ""),
 		"case_id": json.get("case_id", ""),
 		"difficulty": json.get("difficulty", 0),
@@ -177,7 +226,7 @@ func get_slot_list_sorted() -> Array:
 		var meta = get_slot_meta(i)
 		if meta.get("exists", false):
 			list.append(meta)
-	list.sort_custom(func(a, b): return int(a.get("timestamp", 0)) > int(b.get("timestamp", 0)))
+	list.sort_custom(func(a, b): return effective_timestamp(a) > effective_timestamp(b))
 	return list
 
 ## 自动分配存档槽位：优先空槽位；全满时覆盖时间戳最旧的槽位。
@@ -189,7 +238,7 @@ func pick_auto_slot() -> int:
 		var meta = get_slot_meta(i)
 		if not meta.get("exists", false):
 			return i
-		var ts := int(meta.get("timestamp", 0))
+		var ts := effective_timestamp(meta)
 		if ts < oldest_ts:
 			oldest_ts = ts
 			oldest_slot = i
@@ -216,6 +265,7 @@ func _ready() -> void:
 	# 本地缓存（Web 端 IndexedDB）会随环境重建/换设备消失，
 	# 这一步保证玩家重新进入游戏时读档面板仍能看到自己的存档。
 	_sync_from_server_deferred()
+	_setup_auto_save()
 
 func _sync_from_server_deferred() -> void:
 	# 等一帧再发：此时 autoload 之间的连接与网络探测都已就绪
@@ -268,12 +318,7 @@ func _on_connectivity_changed(online: bool) -> void:
 ## 另一条进度线（本地槽位与云端 UNIQUE(user_id,slot) 一起被覆盖）。
 ## current_slot 非法才回退自动选槽；新开游戏默认 current_slot=0，与旧行为一致。
 func save_game() -> Dictionary:
-	var slot := 0
-	if GameManager and GameManager.current_slot >= 0 and GameManager.current_slot < SLOT_COUNT:
-		slot = GameManager.current_slot
-	else:
-		slot = pick_auto_slot()
-	return await save_to_slot(slot)
+	return await save_to_slot(_active_slot())
 
 ## 保存到指定槽位（0..SLOT_COUNT-1）。本地槽位文件为权威；有身份时再镜像云端。
 ## 返回结构（所有保存路径一致）：
@@ -299,6 +344,10 @@ func save_to_slot(slot: int) -> Dictionary:
 		return _status_result(STATUS_BLOCKED, {}, "尚未进入案件，没有可保存的进度")
 	save_data["slot"] = slot
 	last_save_slot = slot
+	# 继承该槽位上一份的服务端时间作为「基线」：离线保存时它是 sync 裁决的基准，
+	# 上传成功后由 _stamp_server_time() 更新为新的服务端时间。
+	save_data["server_updated_at"] = str(_read_slot_json(slot_path(slot)).get("server_updated_at", ""))
+	save_data["local_dirty"] = true
 
 	# 1) 始终写入本地槽位（权威副本）
 	var local_res = _write_slot_file(slot, save_data)
@@ -326,9 +375,13 @@ func save_to_slot(slot: int) -> Dictionary:
 	var server_res = await _save_to_server()
 	if not server_res.get("error", true):
 		var merged := local_res.duplicate()
-		for k in ["save_id", "timestamp"]:
+		for k in ["save_id", "timestamp", "updated_at"]:
 			if server_res.has(k):
 				merged[k] = server_res[k]
+		# 服务端已受理：把服务端权威时间写回本地槽位，本地内容不再算 dirty
+		if not server_res.get("queued", false) and not str(server_res.get("updated_at", "")).is_empty():
+			_stamp_server_time(slot, str(server_res["updated_at"]))
+			merged["server_updated_at"] = server_res["updated_at"]
 		return _status_result(STATUS_QUEUED if server_res.get("queued", false) else STATUS_SYNCED, merged)
 	return _status_result(STATUS_CLOUD_FAILED, local_res, str(server_res.get("message", "云端同步失败")))
 
@@ -378,11 +431,157 @@ func notify_result(result: Dictionary, with_time: bool = false) -> void:
 	elif UIManager:
 		UIManager.show_notification(text)
 
+# ============ 自动存档 / 退出兜底 ============
+
+## 接上自动存档：定时巡检（覆盖线索/星级/笔记等不单独发信号的变化）+ 关键节点信号。
+## 游客静默跳过、开关关闭跳过、60s 节流、进度无变化不写 —— 全部收口在 auto_save()。
+func _setup_auto_save() -> void:
+	_auto_save_timer = Timer.new()
+	_auto_save_timer.wait_time = AUTO_SAVE_POLL_SEC
+	_auto_save_timer.autostart = true
+	_auto_save_timer.timeout.connect(func(): auto_save("periodic"))
+	add_child(_auto_save_timer)
+	if SystemEventBus:
+		SystemEventBus.case_completed.connect(func(_cid, _stars): auto_save("case_completed"))
+		SystemEventBus.progress_updated.connect(func(_cid, _c, _t, _r): auto_save("progress"))
+	_install_web_exit_hooks()
+
+## 自动存档唯一入口。返回与 save_to_slot 同结构；被跳过时 {"skipped": true, "reason": ...}。
+## 三重闸门：开关（SettingsManager.auto_save_enabled）→ 游客（静默，不弹提示）→ 60s 节流。
+## 「进度确有变化」用存档 payload 指纹判断（去掉 timestamp 等易变字段），没变就不写盘。
+func auto_save(reason: String = "auto") -> Dictionary:
+	if _auto_save_running:
+		return {"error": false, "skipped": true, "reason": "running"}
+	if is_guest_blocked():
+		return {"error": false, "skipped": true, "reason": "guest"}
+	if SettingsManager and not bool(SettingsManager.get_setting("auto_save_enabled")):
+		return {"error": false, "skipped": true, "reason": "disabled"}
+	if not has_active_progress():
+		return {"error": false, "skipped": true, "reason": "no_progress"}
+	var now := int(Time.get_unix_time_from_system())
+	if _last_auto_save_at > 0 and now - _last_auto_save_at < AUTO_SAVE_THROTTLE_SEC:
+		return {"error": false, "skipped": true, "reason": "throttled"}
+	var sig := _progress_signature()
+	if not _last_auto_save_sig.is_empty() and sig == _last_auto_save_sig:
+		return {"error": false, "skipped": true, "reason": "unchanged"}
+	_auto_save_running = true
+	var res: Dictionary = await save_game()
+	_auto_save_running = false
+	# 本地写成功（含云端失败的 cloud_failed/queued）才算这次自动存档完成；
+	# 本地写失败要保留节流窗口为 0，下个周期重试。被 BLOCKED（无案件）也记一次，避免每周期空转。
+	var status := str(res.get("status", ""))
+	if not res.get("error", true) or status == STATUS_BLOCKED:
+		_last_auto_save_at = now
+		_last_auto_save_sig = sig
+		print("[SaveManager] 自动存档 (", reason, ") status=", status, " 槽位 ", int(res.get("slot", last_save_slot)))
+	return res
+
+## 进度指纹：用存档 payload 去掉易变字段后哈希；空 case_id 时返回空串。
+func _progress_signature() -> String:
+	var keep_ts := last_save_timestamp
+	var keep_data := save_data
+	_build_save_data()
+	var d := save_data.duplicate(true)
+	for k in ["timestamp", "server_updated_at", "local_dirty", "metadata"]:
+		d.erase(k)
+	var sig := JSON.stringify(d).sha256_text()
+	last_save_timestamp = keep_ts
+	save_data = keep_data
+	return sig
+
+## Web 端：切后台 / 关页兜底保存。本地同步落盘，上传用 fetch(keepalive) 尽力而为。
+## （sendBeacon 带不了 Authorization 头，不用它。）非 Web 平台直接返回，不报错。
+func _install_web_exit_hooks() -> void:
+	if not OS.has_feature("web"):
+		return
+	if not JavaScriptBridge:
+		return
+	_web_flush_callback = JavaScriptBridge.create_callback(_on_web_hidden)
+	# 把回调挂到 window 上，再由页面层监听 visibilitychange(hidden) / pagehide 触发
+	JavaScriptBridge.eval("""
+		(function(){
+			if (window.__cozeFlushHooksInstalled) return;
+			window.__cozeFlushHooksInstalled = true;
+			var fire = function(){ try { if (window.__cozeFlushSave) window.__cozeFlushSave(); } catch (e) {} };
+			document.addEventListener('visibilitychange', function(){ if (document.visibilityState === 'hidden') fire(); });
+			window.addEventListener('pagehide', fire);
+		})();
+	""", true)
+	var win = JavaScriptBridge.get_interface("window")
+	if win:
+		win.__cozeFlushSave = _web_flush_callback
+
+## JS 回调入口（visibilitychange hidden / pagehide）
+func _on_web_hidden(_args = null) -> void:
+	print("[SaveManager] Web 切后台/关页事件触发兜底保存")
+	web_flush_save("web_hidden")
+
+## 切后台 / 关页时的兜底保存：本地同步写盘 + keepalive fetch 上传（尽力而为）。
+## 受 auto_save_enabled 开关约束（关掉就不自动存）；游客静默跳过。
+## 返回与 save_to_slot 同结构；被跳过时 {"skipped": true, "reason": ...}。
+func web_flush_save(reason: String = "web_flush") -> Dictionary:
+	if is_guest_blocked():
+		return {"error": false, "skipped": true, "reason": "guest"}
+	if SettingsManager and not bool(SettingsManager.get_setting("auto_save_enabled")):
+		return {"error": false, "skipped": true, "reason": "disabled"}
+	if not has_active_progress():
+		return {"error": false, "skipped": true, "reason": "no_progress"}
+	var slot := _active_slot()
+	_build_save_data()
+	if str(save_data.get("case_id", "")).strip_edges().is_empty():
+		return {"error": false, "skipped": true, "reason": "no_case"}
+	save_data["slot"] = slot
+	save_data["server_updated_at"] = str(_read_slot_json(slot_path(slot)).get("server_updated_at", ""))
+	save_data["local_dirty"] = true
+	last_save_slot = slot
+	var local_res := _write_slot_file(slot, save_data, false)
+	if local_res.get("error", true):
+		return _status_result(STATUS_LOCAL_FAILED, local_res, str(local_res.get("message", "本地存档写入失败")))
+	_last_auto_save_at = int(Time.get_unix_time_from_system())
+	_last_auto_save_sig = _progress_signature()
+	var uploaded := _web_keepalive_upload(save_data)
+	print("[SaveManager] 切后台/关页兜底保存 (", reason, ") 槽位 ", slot, " 已落盘，上传=", uploaded)
+	return _status_result(STATUS_SYNCED if uploaded else STATUS_QUEUED, local_res,
+		"" if uploaded else "已保存到本机")
+
+## 用浏览器原生 fetch(keepalive) 尽力把存档发出去：页面正在卸载，Godot 的 HTTPRequest 来不及完成。
+func _web_keepalive_upload(payload: Dictionary) -> bool:
+	if not OS.has_feature("web") or not JavaScriptBridge:
+		return false
+	if not APIManager or not APIManager.is_online or APIManager.auth_token.is_empty():
+		return false
+	var url := str(APIManager.base_url).rstrip("/") + "/api/saves"
+	var js := "(function(){try{fetch(%s,{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','Authorization':'Bearer '+%s},body:%s});return true;}catch(e){return false;}})();" % [
+		JSON.stringify(url), JSON.stringify(APIManager.auth_token), JSON.stringify(JSON.stringify(payload))]
+	var r = JavaScriptBridge.eval(js, true)
+	return bool(r)
+
+## 退出游戏（Web reload / 桌面 quit）前的最后一次保存：仅登录且确有活跃进度时存。
+## 返回 save_to_slot 同结构；跳过时 {"skipped": true, "reason": ...}。
+func save_before_exit() -> Dictionary:
+	if AuthManager == null or not AuthManager.is_authenticated():
+		return {"error": false, "skipped": true, "reason": "guest"}
+	if not has_active_progress():
+		return {"error": false, "skipped": true, "reason": "no_progress"}
+	return await save_game()
+
+## 当前活跃槽位：优先 GameManager.current_slot（读档后已回写），非法时自动选槽
+func _active_slot() -> int:
+	if GameManager and GameManager.current_slot >= 0 and GameManager.current_slot < SLOT_COUNT:
+		return GameManager.current_slot
+	return pick_auto_slot()
+
+# ============ 数据收集 ============
+
 func _build_save_data() -> void:
 	## 从各子系统收集存档数据
 	save_data = {
 		"save_version": save_version,
 		"timestamp": Time.get_unix_time_from_system(),
+		# 服务端权威时间：写入成功后由 _stamp_server_time() 回填；裁决只认它，不认本机 timestamp
+		"server_updated_at": "",
+		# 本地内容是否尚未被服务端确认（离线保存 / 上传失败时为 true）
+		"local_dirty": true,
 		"case_id": GameManager.current_case_id,
 		"scene_id": GameManager.current_scene_id,
 		"difficulty": DifficultyManager.current_difficulty,
@@ -486,7 +685,27 @@ func _save_to_server() -> Dictionary:
 	SystemEventBus.emit_signal("game_saved", last_save_id, last_save_timestamp)
 	game_saved.emit(last_save_id, last_save_timestamp)
 	return {"error": false, "queued": false, "synced": true,
-		"save_id": last_save_id, "timestamp": last_save_timestamp}
+		"save_id": last_save_id, "timestamp": last_save_timestamp,
+		"updated_at": str(data.get("updated_at", ""))}
+
+## 把服务端权威时间写回本地槽位并清掉 dirty 标记（不上传、不发事件）。
+## 存档里的 timestamp 仍是客户端时间（老档/展示兼容），裁决一律用 server_updated_at。
+func _stamp_server_time(slot: int, server_updated_at: String) -> void:
+	var json := _read_slot_json(slot_path(slot))
+	if json.is_empty():
+		return
+	json["server_updated_at"] = server_updated_at
+	json["local_dirty"] = false
+	var keep_id := last_save_id
+	_write_slot_file(slot, json, false)
+	last_save_id = keep_id
+
+## 云端来的存档落地前打上服务端时间戳（本地不再 dirty）
+func _with_server_stamp(save: Dictionary) -> Dictionary:
+	var out := save.duplicate(true)
+	out["server_updated_at"] = str(save.get("updated_at", ""))
+	out["local_dirty"] = false
+	return out
 
 # ============ 读档操作 ============
 
@@ -540,20 +759,19 @@ func _restore_slot_from_server(slot: int) -> bool:
 	var save := await _fetch_slot_from_server(slot)
 	if save.is_empty():
 		return false
-	_write_slot_file(slot, save, false)
-	_restore_from_dict(save)
+	var stamped := _with_server_stamp(save)
+	_write_slot_file(slot, stamped, false)
+	_restore_from_dict(stamped)
 	print("[SaveManager] 已从云端恢复存档 (槽位 ", slot, ")")
 	SystemEventBus.emit_signal("game_loaded")
 	game_loaded.emit("slot_" + str(slot), save.get("case_id", ""))
 	return true
 
-## 云端 ↔ 本地同步（双向，按时间戳裁决谁权威）。
+## 云端 ↔ 本地同步（双向，按**服务端时间**裁决谁权威，不信本机时钟）。
 ## 目的：环境重建后本地缓存为空时读档面板仍能列出并加载云端存档；反过来本地更新
 ## 而云端落后（或云端压根没有）时把本地推上去，避免本地进度被静默丢弃。
-## 冲突规则（逐槽位比较存档内 timestamp，即"这份进度是什么时候存的"）：
-##   云端更新 → 覆盖本地（覆盖前 _write_slot_file 会把本地旧档存成 .bak）
-##   本地更新 → 上传本地
-##   相同     → 不动
+## 冲突规则见 _resolve_sync_conflict()：比较的是后端返回的 updated_at（服务端时间）
+## 与本地记下的 server_updated_at，玩家把系统时间调早/调晚都不影响胜负。
 ## force=true 时无视节流窗口、且不信 is_online 缓存（登录后/网络恢复需要立即裁决）。
 func sync_from_server(force: bool = false) -> Dictionary:
 	# 游客整条云链路关闭：游客云端档案已不可见（get_slot_meta 恒不存在），再同步只会
@@ -603,19 +821,23 @@ func _sync_body(force: bool) -> Dictionary:
 		if slot < 0 or slot >= SLOT_COUNT:
 			continue
 		remote_slots[slot] = true
-		var remote_ts := int(s.get("timestamp", 0))
+		var remote_updated := str(s.get("updated_at", ""))
 		var local_meta := get_slot_meta(slot)
 		if local_meta.get("exists", false):
-			var local_ts := int(local_meta.get("timestamp", 0))
-			if remote_ts <= local_ts:
-				# 本地不旧于云端：保留本地；本地更新时把本地推上去
-				if remote_ts < local_ts and await _upload_local_slot(slot):
+			var decision := _resolve_sync_conflict(local_meta, remote_updated, int(s.get("timestamp", 0)))
+			if decision == "local":
+				if await _upload_local_slot(slot):
 					uploaded += 1
+				continue
+			if decision == "same":
+				# 老档（无 server_updated_at）内容与云端一致时顺手补上服务端时间，下次起走服务端时间裁决
+				if str(local_meta.get("server_updated_at", "")).is_empty() and not remote_updated.is_empty():
+					_stamp_server_time(slot, remote_updated)
 				continue
 		var save := await _fetch_slot_from_server(slot)
 		if save.is_empty():
 			continue
-		_write_slot_file(slot, save, false)
+		_write_slot_file(slot, _with_server_stamp(save), false)
 		synced += 1
 
 	# 云端没有、本地有：自动上传本地，不让本地进度在换设备/清缓存后凭空消失
@@ -633,6 +855,32 @@ func _sync_body(force: bool) -> Dictionary:
 		print("[SaveManager] 本地存档已上传云端: ", uploaded, " 个槽位")
 	return {"error": false, "synced": synced, "uploaded": uploaded}
 
+## 冲突裁决（逐槽位，只比服务端时间）：返回 "local"（上传本地）/ "remote"（覆盖本地）/ "same"。
+##   本地 dirty（本地有服务端还没收到的新进度）：
+##     云端仍停在本地基线（remote == 本地 server_updated_at）或无基线 → 本地赢
+##     云端在基线之后又被别的设备写过（remote > 基线）→ 云端赢（本地旧档进 .bak）
+##   本地不 dirty（本地内容 == 云端在 local 时刻的内容）：
+##     remote > local → 云端赢；remote < local → 本地赢；相等 → 不动
+## 老档（没有 server_updated_at，改动前的存档）退回旧的客户端 timestamp 比较，保持兼容；
+## 首次同步后会被补上服务端时间，之后不再依赖本机时钟。
+func _resolve_sync_conflict(local_meta: Dictionary, remote_updated: String, remote_legacy_ts: int) -> String:
+	var remote_ms := server_time_ms(remote_updated)
+	var local_ms := server_time_ms(str(local_meta.get("server_updated_at", "")))
+	if remote_ms <= 0 or local_ms <= 0:
+		var lt := int(local_meta.get("timestamp", 0))
+		if remote_legacy_ts > lt:
+			return "remote"
+		if remote_legacy_ts < lt:
+			return "local"
+		return "same"
+	if bool(local_meta.get("local_dirty", false)):
+		return "remote" if remote_ms > local_ms else "local"
+	if remote_ms > local_ms:
+		return "remote"
+	if remote_ms < local_ms:
+		return "local"
+	return "same"
+
 ## 把本地槽位内容推上云端（本地权威的方向）。
 ## 离线 → 入队等补传；在线但服务端拒绝 → 只提示不排队（重试无意义且会污染队列）。
 func _upload_local_slot(slot: int) -> bool:
@@ -642,6 +890,9 @@ func _upload_local_slot(slot: int) -> bool:
 	payload["slot"] = slot
 	var res = await APIManager.upload_save(payload)
 	if not res.get("error", true):
+		var su := str(res.get("data", {}).get("updated_at", ""))
+		if not su.is_empty():
+			_stamp_server_time(slot, su)
 		print("[SaveManager] 本地存档已上传云端 (槽位 ", slot, ")")
 		return true
 	var msg := str(res.get("message", "存档上传失败"))
@@ -697,10 +948,10 @@ func _load_from_server() -> bool:
 	if save.is_empty():
 		return false
 	
-	# 云端较新才覆盖本地（按时间戳），避免把进度往回退
-	var local_ts = last_save_timestamp
-	var server_ts = save.get("timestamp", 0)
-	if local_ts > 0 and server_ts > 0 and server_ts < local_ts:
+	# 云端较新才覆盖本地（按服务端时间），避免把进度往回退
+	var local_ms := server_time_ms(last_server_updated_at)
+	var server_ms := server_time_ms(str(save.get("updated_at", "")))
+	if local_ms > 0 and server_ms > 0 and server_ms < local_ms:
 		print("[SaveManager] 云端存档较旧，保留本地缓存")
 		return false
 	
@@ -733,6 +984,7 @@ func _restore_from_dict(data: Dictionary) -> void:
 	else:
 		StarRatingSystem.case_branch_log = {}
 	last_save_timestamp = data.get("timestamp", 0)
+	last_server_updated_at = str(data.get("server_updated_at", data.get("updated_at", "")))
 	
 	# 恢复其他状态
 	if data.has("dialogue_progress"):

@@ -78,3 +78,4 @@ godot_project/tools/godot/editor_extract/
 # 本地改动前的源文件快照（仅本机留档，不入库；切勿放进 godot_project/ 内，会与全局 class_name 冲突）
 /backups/guest_gate_*/
 /backups/slot_ratelimit_logout_*/
+/backups/server_time_autosave_*/

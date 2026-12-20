@@ -294,7 +294,13 @@ func _cloud_saves() -> Array:
 	for s in saves:
 		if s is Dictionary and not str(s.get("case_id", "")).strip_edges().is_empty():
 			out.append(s)
-	out.sort_custom(func(a, b): return int(a.get("timestamp", 0)) > int(b.get("timestamp", 0)))
+	# 云端列表按服务端时间倒序（客户端 timestamp 可能被玩家改过系统时间）；缺 updated_at 时回退 timestamp
+	out.sort_custom(func(a, b):
+		var sa := SaveManager.server_time_ms(str(a.get("updated_at", "")))
+		var sb := SaveManager.server_time_ms(str(b.get("updated_at", "")))
+		if sa != sb:
+			return sa > sb
+		return int(a.get("timestamp", 0)) > int(b.get("timestamp", 0)))
 	return out
 
 ## 登录已有账号且云端有档：二选一，绝不静默覆盖

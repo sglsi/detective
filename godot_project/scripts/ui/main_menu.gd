@@ -7,6 +7,21 @@ var _state := MenuState.TITLE
 var _auth_panel: Control
 var _message_lbl: Label
 var _root: Control
+var _quitting := false
+
+## 退出游戏：登录且有未落盘进度时先存一次，再 reload / 退出。
+## Web 上 reload 会丢弃内存态，没这一步玩家刚打的进度就没了。
+func _on_quit_pressed() -> void:
+	if _quitting:
+		return
+	_quitting = true
+	if SaveManager:
+		var res = await SaveManager.save_before_exit()
+		print("[MainMenu] 退出前保存：", str(res.get("status", res.get("reason", ""))))
+	if OS.has_feature("web"):
+		if JavaScriptBridge: JavaScriptBridge.eval("window.location.reload()", true)
+	else:
+		get_tree().quit()
 
 func _ready() -> void:
 	# 活场景 demo 独立入口：URL 带 #alive 时切入（演示用，不接主游戏流程）
@@ -102,10 +117,7 @@ func _ready() -> void:
 	# 退出
 	var bq = mkbtn("退出游戏", Vector2(980, 720), Vector2(220, 60), false)
 	BtnIconCenter.apply_center(bq, "res://assets/ui/icons/door_open.png", 30, 8)
-	bq.pressed.connect(func():
-		if OS.has_feature("web"):
-			if JavaScriptBridge: JavaScriptBridge.eval("window.location.reload()", true)
-		else: get_tree().quit())
+	bq.pressed.connect(func(): _on_quit_pressed())
 	_root.add_child(bq)
 
 	# 游客（云端存档按稳定游客 id 隔离，同样可读档）
@@ -298,7 +310,7 @@ func _build_start_panel() -> void:
 
 		var il = Label.new()
 		if exists:
-			il.text = _scene_name(meta.get("scene_id", "")) + "  ·  " + _fmt_time(meta.get("timestamp", 0))
+			il.text = _scene_name(meta.get("scene_id", "")) + "  ·  " + _fmt_time(SaveManager.effective_timestamp(meta) if SaveManager else meta.get("timestamp", 0))
 		else:
 			il.text = "（空）"
 		il.add_theme_font_size_override("font_size", 16)

@@ -104,7 +104,7 @@ func _build() -> void:
 		if exists:
 			var sid = meta.get("scene_id", "")
 			var sname = SCENE_NAMES.get(sid, sid)
-			info.text = sname + "  ·  " + _fmt_time(meta.get("timestamp", 0))
+			info.text = sname + "  ·  " + _fmt_time(SaveManager.effective_timestamp(meta) if SaveManager else meta.get("timestamp", 0))
 		else:
 			info.text = "（空槽位）"
 		info.add_theme_font_size_override("font_size", 16)

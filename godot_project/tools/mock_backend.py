@@ -14,17 +14,33 @@
   POST /mock/reset            -> 重设云端 + 清空请求日志
   GET  /mock/state            -> {"seq","log","cloud","uploads"}
 """
+import datetime
 import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-STATE = {"cloud": {}, "log": [], "uploads": [], "seq": 0}
+STATE = {"cloud": {}, "log": [], "uploads": [], "seq": 0,
+         "server_now_ms": 0, "server_writes": 0}
 LOCK = threading.Lock()
 
 
 def _now_ms():
     return int(time.time() * 1000)
+
+
+def _iso(ms):
+    dt = datetime.datetime.fromtimestamp(ms / 1000.0, tz=datetime.timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + ("%03dZ" % (ms % 1000))
+
+
+def _iso_from_ts(ts):
+    return _iso(int(ts) * 1000)
+
+
+def _cloud_updated_at(payload):
+    """云端行的服务端时间：优先行内 updated_at，缺失则按 timestamp 合成（老数据兼容）。"""
+    return payload.get("updated_at") or _iso_from_ts(int(payload.get("timestamp", 0)))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -70,7 +86,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/mock/state":
             with LOCK:
                 self._send(200, {"seq": STATE["seq"], "log": STATE["log"],
-                                 "cloud": STATE["cloud"], "uploads": STATE["uploads"]})
+                                 "cloud": STATE["cloud"], "uploads": STATE["uploads"],
+                                 "server_now_ms": STATE["server_now_ms"]})
             return
         if path == "/api/health":
             self._record("GET", path, {})
@@ -92,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
                         "scene_id": p.get("scene_id", ""),
                         "timestamp": int(p.get("timestamp", 0)),
                         "save_version": int(p.get("save_version", 1)),
-                        "updated_at": "2026-12-16T00:00:00Z",
+                        "updated_at": _cloud_updated_at(p),
                     })
             self._send(200, {"saves": saves, "count": len(saves)})
             return
@@ -108,7 +125,9 @@ class Handler(BaseHTTPRequestHandler):
             if payload is None:
                 self._send(404, {"error": "该槽位没有存档"})
             else:
-                self._send(200, {"save": payload})
+                out = dict(payload)
+                out["updated_at"] = _cloud_updated_at(payload)
+                self._send(200, {"save": out})
             return
         if path.startswith("/api/progress"):
             self._record("GET", path, {})
@@ -123,10 +142,17 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body()
         if path == "/mock/reset":
             with LOCK:
-                STATE["cloud"] = dict(body.get("cloud") or {})
+                cloud = {}
+                for k, v in (body.get("cloud") or {}).items():
+                    row = dict(v)
+                    row.setdefault("updated_at", _cloud_updated_at(row))
+                    cloud[str(k)] = row
+                STATE["cloud"] = cloud
                 STATE["log"] = []
                 STATE["uploads"] = []
                 STATE["seq"] = 0
+                STATE["server_now_ms"] = int(body.get("server_now_ms") or 0)
+                STATE["server_writes"] = 0
             self._send(200, {"ok": True})
             return
         if path == "/api/auth/login":
@@ -146,12 +172,23 @@ class Handler(BaseHTTPRequestHandler):
                 return
             slot = str(int(body.get("slot", 0)))
             with LOCK:
-                STATE["cloud"][slot] = dict(body)
+                # 服务端权威时间：真实后端是 new Date().toISOString()，这里同样由服务端生成，
+                # server_now_ms 仅用于让探针能确定性地控制服务端时钟。
+                if STATE["server_now_ms"]:
+                    now_ms = STATE["server_now_ms"] + STATE["server_writes"] * 1000
+                    STATE["server_writes"] += 1
+                else:
+                    now_ms = _now_ms()
+                updated_at = _iso(now_ms)
+                row = dict(body)
+                row["updated_at"] = updated_at
+                STATE["cloud"][slot] = row
                 STATE["uploads"].append({"slot": int(slot),
                                          "case_id": body.get("case_id"),
-                                         "timestamp": body.get("timestamp")})
+                                         "timestamp": body.get("timestamp"),
+                                         "updated_at": updated_at})
             self._send(200, {"message": "存档已同步", "save_id": "slot_" + slot,
-                             "updated_at": "2026-12-16T00:00:00Z"})
+                             "updated_at": updated_at})
             return
         if path == "/api/auth/guest":
             self._record("POST", path, body)

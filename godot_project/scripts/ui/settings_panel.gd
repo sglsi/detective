@@ -25,6 +25,7 @@ var _sfx_pct: Label
 var _master_mute: CheckButton
 var _diff_btns: Array[Button] = []
 var _full_toggle: CheckButton
+var _auto_save_toggle: CheckButton
 var _exit_game_btn: Button
 var _logout_btn: Button
 var _auth_btn: Button
@@ -131,6 +132,12 @@ func _build_ui() -> void:
 	_full_toggle.button_pressed = bool(SettingsManager.get_setting("fullscreen"))
 	_full_toggle.toggled.connect(_on_full_toggled)
 	_content.add_child(_full_toggle)
+	# 自动存档开关（save_manager.gd auto_save/web_flush_save 读的就是这个设置；游客不适用）
+	_auto_save_toggle = CheckButton.new()
+	_auto_save_toggle.text = "自动存档（关键节点与切后台时自动保存）"
+	_auto_save_toggle.button_pressed = bool(SettingsManager.get_setting("auto_save_enabled"))
+	_auto_save_toggle.toggled.connect(_on_auto_save_toggled)
+	_content.add_child(_auto_save_toggle)
 
 	# ── 账号组（仅游客可见）──
 	# 游客不允许存档（产品规则），必须在游戏内就能注册/登录，否则只能「退出当前游戏」
@@ -267,6 +274,10 @@ func _on_difficulty_selected(idx: int) -> void:
 
 func _on_full_toggled(on: bool) -> void:
 	SettingsManager.set_setting("fullscreen", on)
+
+
+func _on_auto_save_toggled(on: bool) -> void:
+	SettingsManager.set_setting("auto_save_enabled", on)
 
 
 ## 「退出当前游戏」：结束本局返回主菜单。已登录 → 先存档再退；游客 → 弹确认（进度不落盘）。

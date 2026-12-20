@@ -1301,3 +1301,32 @@ MOCK_URL=http://127.0.0.1:5399 GATE_BRANCH=cancel CLOUD_TS=1797470000 LOCAL_TS=1
 - **顺带修掉一个真缺陷**：`clue_system.gd:134` `clue_count = discovered_clues.size()` 原在 for 循环体内 → `restore_clue_states({})`（清空 / 读一份无线索存档）不归零，`clue_count` 残留旧值。已移到循环外。
 - 回归：`tools/t_logout_reset.gd`（90 断言，哨兵 `LOGOUT_RESET_OK`）：A 种满 13 个 autoload → logout → 逐字段清零；B new_game → `_build_save_data()` payload 无 A 残留且 JSON 全文不含 A 标记；3a 主菜单失效清空 / 3b 场景中失效保留、随后 logout 清空；`master_volume` 与 `default_difficulty` 未被误清。
 - 回归组合：`t_guest_gate.gd` 46/46、`t_probe_login_choice.gd` 七组场景（cloud/local/cancel × 本地较新、本地缺失、云端为空）、`t_probe_menu_login.gd` 4/4、`t_save_slot_target.gd` 17/17、CI 31 通过 / 1 跳过 / 0 失败、云端 `game_saves` 保持 5 行 / 1 guest / latest 2026-12-15。
+
+## 服务端权威时间 + 自动存档 / 切后台兜底保存（2026-12-20）
+
+两项存档时序修复，改动前备份在 `backups/server_time_autosave_20261220_101418/`（9 文件，已 gitignore）。
+
+**2. 冲突裁决只认服务端时间（`autoload/save_manager.gd`）**
+- 后端本来就是服务端生成 `updated_at = new Date().toISOString()`（Supabase/SQLite 两模式都是，POST `/api/saves` 返回 `updated_at`，GET 列表/单槽也带），**无需改后端**；问题全在客户端拿本机 `timestamp` 比大小。
+- 本地槽位新增两字段（老档无这两个键也能读，缺失回退旧 `timestamp` 比较）：`server_updated_at`（最近一次成功同步时的服务端 ISO 时间）、`local_dirty`（本地内容尚未被服务端确认）。`timestamp` 保留原样只作展示兜底，不再参与裁决。
+- `_resolve_sync_conflict(local_meta, remote_updated, remote_legacy_ts)` → `local|remote|same`：本地 dirty 时云端服务端时间**更晚**才判云端赢（否则本地赢）；本地 clean 时纯比两边服务端时间；任一侧缺服务端时间退回旧 `timestamp` 比较（老档兼容），并在 `same` 时顺手给老档补 `server_updated_at`（自愈）。`_sync_body` 用它的结果决定 `_upload_local_slot` / 拉云端 / 跳过。
+- 写入链路：`save_to_slot` 先继承上一份 `server_updated_at` 并置 `local_dirty=true`，服务端 ack 后 `_stamp_server_time()` 回填服务端时间 + 清 dirty；`_upload_local_slot` / `_restore_slot_from_server` 同样回填（`_with_server_stamp`）。
+- 展示/排序改服务端时间：`slot_dialog.gd`、`main_menu.gd` 用 `SaveManager.effective_timestamp(meta)`；`auth_panel.gd` 云端列表按 `SaveManager.server_time_ms(updated_at)` 倒序；`get_slot_list_sorted` / `pick_auto_slot` 同步改。
+- 回归：`tools/t_server_time_sync.gd`（34 断言，哨兵 `SERVER_TIME_SYNC_OK`，须连 `tools/mock_backend.py`）：本机时钟 +1/-1 天 × dirty/clean 四种组合胜负与数据、云端被别的设备更新、老档兼容、在线保存回填服务端时间、再 sync 不重复上传、ISO 解析（`Z`/`+00:00`/`+08:00`/非法）。
+- **探针踩坑**：`Time.get_datetime_string_from_unix_time(secs, use_space)` 第二参是 `use_space`，传 `true` 得到空格分隔串，与 mock 的 `T` 分隔对不上 → 必须传 `false`。
+
+**5a. 接上 `auto_save_enabled`（`save_manager.gd` + `scripts/ui/settings_panel.gd`）**
+- 触发点：30s 巡检 `Timer`（覆盖线索/星级/笔记等不发信号的变化）+ `SystemEventBus.case_completed` / `progress_updated` 两个关键节点信号；全部收口到 `SaveManager.auto_save(reason)`。
+- 闸门顺序：重入（`_auto_save_running`）→ 游客（`is_guest_blocked()`，**静默返回 skipped，不调 `notify_result`，不弹任何提示**）→ 开关（`SettingsManager.auto_save_enabled`）→ 无活跃进度（`has_active_progress()`）→ 60s 节流（`AUTO_SAVE_THROTTLE_SEC`，最多 15 次/15min，远低于 200/15min 限流预算）→ 进度指纹未变（`_progress_signature()`：`_build_save_data()` 后去掉 `timestamp/server_updated_at/local_dirty/metadata` 再 sha256）。
+- 设置面板「常规」组新增「自动存档」CheckButton → `SettingsManager.set_setting("auto_save_enabled", on)`，关掉后 `auto_save` / `web_flush_save` 都直接 skipped。
+- `save_game()` 改用 `_active_slot()`（与 `auto_save` / `web_flush_save` 同一套槽位解析）。
+
+**5b. Web 切后台 / 关页 / 退出游戏兜底保存**
+- `_install_web_exit_hooks()`（`OS.has_feature("web")` 包住，非 Web 直接 return，不报错）：用 `JavaScriptBridge` 在页面层注册 `visibilitychange`(hidden) + `pagehide` 监听 → 调 `window.__cozeFlushSave`（`JavaScriptBridge.create_callback(_on_web_hidden)`，引用存 `_web_flush_callback` 防被回收）→ `web_flush_save()`。
+- `web_flush_save()`：受 `auto_save_enabled` 与游客门禁约束；**先同步写本地槽位**（`_write_slot_file(..., emit_events=false)`），再用 `_web_keepalive_upload()` 尽力上传——`JavaScriptBridge.eval` 里 `fetch(url,{method:'POST',keepalive:true,headers:{Authorization:'Bearer '+token}})`，**不用 sendBeacon**（带不了 Authorization 头）。上传成功 `synced`，否则 `queued`（不假装已同步）。
+- 主菜单「退出游戏」：`main_menu._on_quit_pressed()` → `SaveManager.save_before_exit()`（仅登录 + 有活跃进度时 `save_game()`）→ 再 `location.reload()` / `quit()`。
+- 实测：`tools/t_autosave_flush.gd`（55 断言，哨兵 `AUTOSAVE_FLUSH_OK`，须连 mock 5399）覆盖定时器/信号触发、60s 节流、进度未变不写、开关关闭跳过、游客静默（root 子节点数不变、不写本地/云端）、`web_flush_save` 在 headless 下本地落盘 + 不假装上传、`save_before_exit` 后清内存读回一致、设置面板开关联动、指纹稳定性。
+- Web 端真机验证：重导 `web_build`（`index.pck` 159,322,544 B @ 12-20 10:32，`inject_pck_version.py` 补回防缓存 meta + `mainPack` 戳）→ `proxy_server.py --port 5080` 指向 mock 5399 → playwright 打开页面：`window.__cozeFlushHooksInstalled===true`、`typeof window.__cozeFlushSave==='function'`，派发 `pagehide` / `visibilitychange`(hidden) / 直调回调各触发一次 Godot `_on_web_hidden`（控制台 3 条 `[SaveManager] Web 切后台/关页事件触发兜底保存`），零 JS/SCRIPT ERROR。
+- **探针防抖**：`t_autosave_flush` 必须停 `APIManager._probe_timer` 并先等 ~6.5s（让启动期 health 探测的 5s 重试跑完）再 reset mock 计数——否则重试命中 mock 会把 `is_online` 翻成 true → `connectivity_changed` → `SaveManager` 自动 `flush_pending/sync_from_server`，上传计数凭空 +2。
+- **顺带修掉的测试卫生问题**：`t_setting_panel_probe.gd` 会把 `user://settings.cfg` 的 `default_difficulty` 留成 2(HARD) → `test_badge_system` 因「无提示大师」多出一枚徽章而 FAIL。现探针结束时还原原 `default_difficulty` 并 `DifficultyManager.reset_to_default()`。
+- 回归组合：`t_guest_gate` 46/46、`t_save_slot_target` 17/17、`t_logout_reset` 90/90、`t_probe_menu_login` 4/4（退出码 134 是既有 quit 期 signal 11，HEAD 同样复现，断言全过）、`t_probe_login_choice` 全过、`t_setting_panel_probe` OK、CI 31 通过 / 1 跳过 / 0 失败、云端 `game_saves` 保持 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。
