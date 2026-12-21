@@ -79,3 +79,4 @@ godot_project/tools/godot/editor_extract/
 /backups/guest_gate_*/
 /backups/slot_ratelimit_logout_*/
 /backups/server_time_autosave_*/
+/backups/atomic_version_*/

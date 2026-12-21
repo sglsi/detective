@@ -15,6 +15,8 @@ signal game_loaded(save_id: String, case_id: String)
 signal save_sync_failed(error: String)
 signal slot_recovered_from_backup(slot: int)
 signal no_save_found
+## 存档版本不兼容被拒绝读取（高版本 / 缺迁移步骤）。UI 可监听后给玩家可读提示。
+signal save_version_rejected(slot: int, message: String)
 
 # ============ 存档结果状态 ============
 # 只用 error 布尔无法区分「真同步成功」与「只存了本机」，是「显示已保存、其实没上云」
@@ -25,10 +27,18 @@ const STATUS_CLOUD_FAILED := "cloud_failed"  # 本地写成功 + 云端同步失
 const STATUS_LOCAL_FAILED := "local_failed"  # 本地写盘失败
 const STATUS_BLOCKED := "blocked"            # 无可保存进度 / 无效槽位
 
+# ============ 存档格式版本 ============
+# 写入口一律写 CURRENT_SAVE_VERSION；读档按此值分流：
+#   缺字段（老档）→ 视为当前兼容版本，正常读，写回时补上字段
+#   == 当前      → 直接读
+#   <  当前      → 按版本号逐级走迁移链（_migration_steps）
+#   >  当前      → 明确拒绝（不读、不写本地、不上传）
+const CURRENT_SAVE_VERSION := 1
+
 # ============ 数据 ============
 
 var save_data: Dictionary = {}
-var save_version: int = 1
+var save_version: int = CURRENT_SAVE_VERSION
 var last_save_timestamp: int = 0
 ## 最近一次读/写的存档所对应的服务端权威时间（ISO，来自后端 updated_at）。
 ## 冲突裁决只认它，不认本机时钟。
@@ -68,6 +78,21 @@ static func effective_timestamp(meta: Dictionary) -> int:
 
 ## 最近一次「从备份恢复」的提示文案（探针断言 / UI 复用的唯一真相源）
 var last_backup_restore_message: String = ""
+
+## 最近一次「存档版本被拒绝」的可读提示（探针断言用）
+var last_save_reject_message: String = ""
+
+## 迁移步骤表：from_version -> Callable(data: Dictionary) -> Dictionary，把 v 的数据升到 v+1。
+## 生产链当前为空（版本 1 是首个版本）；以后改存档结构时 register_migration(N, func(d): ...)。
+var _migration_steps: Dictionary = {}
+
+## 读档判定的「目标版本」，生产恒等于 CURRENT_SAVE_VERSION。
+## 仅探针会临时改大，用来验证多级迁移链按版本号顺序执行。
+var _read_target_version: int = CURRENT_SAVE_VERSION
+
+## 探针写盘故障注入（生产恒为 ""）："abort" = 写到一半就中断并留下 .tmp（模拟进程被杀）；
+## "corrupt" = 写出的内容截断，走正常校验路径被拦住。
+var _fault_inject: String = ""
 
 # ============ 多槽位存档 ============
 # 3 个本地槽位，按登录用户隔离，存于 user://saves/<用户>/slot_0.json .. slot_2.json。
@@ -143,6 +168,65 @@ func slot_path(slot: int) -> String:
 ## 只保留最近 1 份（每次写入覆盖），不累积。
 func slot_backup_path(slot: int) -> String:
 	return SLOT_DIR + _user_namespace() + "/" + SLOT_FILE_PREFIX + str(slot) + ".bak.json"
+
+## 原子写的临时文件路径（写成功并校验通过后才 rename 成主档；失败清理，不留垃圾）
+func slot_tmp_path(slot: int) -> String:
+	return slot_path(slot) + ".tmp"
+
+## 删除文件（不存在/删不掉都不报错）
+func _remove_quiet(path: String) -> void:
+	if FileAccess.file_exists(path):
+		DirAccess.remove_absolute(path)
+
+# ============ 存档版本闸门 ============
+
+## 注册一条迁移步骤：把 from_version 的存档内容升到 from_version + 1（返回新字典）。
+func register_migration(from_version: int, step: Callable) -> void:
+	_migration_steps[from_version] = step
+
+## 清空迁移步骤（探针注册测试迁移后必须调用，避免污染生产注册表）
+func clear_migrations() -> void:
+	_migration_steps.clear()
+
+## 读档前的统一版本闸门：本地档与云端 payload 两条路径都过它。
+## 返回 {"ok", "data", "reason", "message", "migrated_from", "needs_backfill"}
+##   ok=false 时调用方必须：不读、不写本地、不上传，并把 message 提示给玩家。
+func _prepare_payload_for_read(data: Dictionary) -> Dictionary:
+	var target := _read_target_version
+	var has_ver := data.has("save_version") and str(data["save_version"]) != ""
+	var ver := int(data["save_version"]) if has_ver else target
+	if ver > target:
+		return {"ok": false, "reason": "future_version", "migrated_from": ver, "needs_backfill": false,
+			"data": {},
+			"message": "该存档由更高版本的游戏保存（存档版本 v%d，当前支持 v%d），请更新游戏后再读取" % [ver, target]}
+	var out := data.duplicate(true)
+	var migrated_from := ver
+	var v := ver
+	while v < target:
+		if not _migration_steps.has(v):
+			return {"ok": false, "reason": "no_migration", "migrated_from": ver, "needs_backfill": false,
+				"data": {},
+				"message": "存档版本 v%d 无法升级到当前版本 v%d（缺少迁移步骤），已保留原文件未改动" % [ver, target]}
+		var step: Callable = _migration_steps[v]
+		var next = step.call(out)
+		if not next is Dictionary:
+			return {"ok": false, "reason": "migration_failed", "migrated_from": ver, "needs_backfill": false,
+				"data": {},
+				"message": "存档迁移失败（v%d → v%d），已保留原文件未改动" % [v, v + 1]}
+		out = next
+		v += 1
+		out["save_version"] = v
+	out["save_version"] = target
+	return {"ok": true, "data": out, "reason": "", "message": "",
+		"migrated_from": migrated_from, "needs_backfill": (not has_ver) or (migrated_from < target)}
+
+## 拒绝读取时的统一反馈：记录文案 + 打印 + 发信号 + 提示玩家（不碰任何文件/网络）
+func _reject_payload_read(slot: int, prep: Dictionary) -> void:
+	last_save_reject_message = str(prep.get("message", "存档版本不兼容，无法读取"))
+	print("[SaveManager] ", last_save_reject_message)
+	save_version_rejected.emit(slot, last_save_reject_message)
+	if UIManager:
+		UIManager.show_warning(last_save_reject_message)
 
 ## 读取任意存档文件的 JSON（文件缺失/无法打开/不可解析一律返回 {}）。
 ## 用 JSON.new().parse() 而不是 JSON.parse_string()：后者解析失败会往控制台喷 ERROR，
@@ -576,7 +660,7 @@ func _active_slot() -> int:
 func _build_save_data() -> void:
 	## 从各子系统收集存档数据
 	save_data = {
-		"save_version": save_version,
+		"save_version": CURRENT_SAVE_VERSION,
 		"timestamp": Time.get_unix_time_from_system(),
 		# 服务端权威时间：写入成功后由 _stamp_server_time() 回填；裁决只认它，不认本机 timestamp
 		"server_updated_at": "",
@@ -620,21 +704,60 @@ func _build_save_data() -> void:
 
 # ============ 本地存档 ============
 
+## 原子写本地槽位：写临时文件 → flush/close → 校验能解析 → rename 覆盖主档。
+## 覆盖前把上一份**合法**旧档转存 .bak.json（保留原语义）：主档写坏/写不进去时
+## 旧档仍在 .bak 里；写失败时主档保持原样，临时文件清理干净，不会留下半截 JSON。
 func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> Dictionary:
 	var dir = DirAccess.open("user://")
 	if dir:
 		dir.make_dir_recursive(_user_save_subdir())
 	var path = slot_path(slot)
+	var tmp = slot_tmp_path(slot)
 	# 覆盖写之前先把上一份**合法**旧档留成 .bak.json：
 	# 主档一旦写成空档/半截内容（12-11 的丢档就是这样），还有一份可回退。
 	# 只备份合法档 → 主档本来就是损坏/空档时不会把好的备份冲掉。
 	_backup_slot_file(slot)
-	var file = FileAccess.open(path, FileAccess.WRITE)
-	if not file:
-		return {"error": true, "message": "无法写入本地存档文件: " + path}
+	# 上次崩溃可能遗留 .tmp：先清掉，避免残留/误用
+	_remove_quiet(tmp)
 
-	file.store_string(JSON.stringify(data, "\t"))
+	var text := JSON.stringify(data, "\t")
+	var file = FileAccess.open(tmp, FileAccess.WRITE)
+	if not file:
+		return {"error": true, "message": "无法写入本地存档临时文件: " + tmp}
+
+	# 探针故障注入（生产恒为 ""）：模拟进程在写临时文件途中被杀 —— 只写一半就返回，
+	# 临时文件留在磁盘上，主档完全没被碰过。
+	if _fault_inject == "abort":
+		file.store_string(text.substr(0, max(1, int(text.length() / 2))))
+		file.close()
+		return {"error": true, "message": "本地存档写入中断（故障注入 abort）"}
+	# 截断内容走正常校验路径：必须被解析校验拦住，主档不动
+	var payload_text := text
+	if _fault_inject == "corrupt":
+		payload_text = text.substr(0, max(1, int(text.length() / 2)))
+	file.store_string(payload_text)
+	file.flush()
+	var werr := file.get_error()
 	file.close()
+	if werr != OK:
+		_remove_quiet(tmp)
+		return {"error": true, "message": "本地存档写入失败(" + str(werr) + "): " + path}
+
+	# 写入后校验：临时文件必须能正常解析成非空字典，坏的绝不能顶替主档
+	if _read_slot_json(tmp).is_empty():
+		_remove_quiet(tmp)
+		return {"error": true, "message": "本地存档校验失败（内容无法解析），已保留原存档"}
+
+	# rename 覆盖主档。Godot 的 rename_absolute 在部分平台（Windows）目标已存在时会失败，
+	# 失败则先删目标再重试一次（旧档已在 .bak 里，最坏情况也有备份可回退）
+	var err := DirAccess.rename_absolute(tmp, path)
+	if err != OK:
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(path)
+		err = DirAccess.rename_absolute(tmp, path)
+	if err != OK:
+		_remove_quiet(tmp)
+		return {"error": true, "message": "本地存档替换失败(" + str(err) + "): " + path}
 
 	if emit_events:
 		print("[SaveManager] 本地存档已保存 (槽位 ", slot, "): ", path)
@@ -759,7 +882,12 @@ func _restore_slot_from_server(slot: int) -> bool:
 	var save := await _fetch_slot_from_server(slot)
 	if save.is_empty():
 		return false
-	var stamped := _with_server_stamp(save)
+	# 云端 payload 走同一套版本闸门：高版本拒绝（不写本地、不覆盖本地档）
+	var prep := _prepare_payload_for_read(save)
+	if not prep.get("ok", false):
+		_reject_payload_read(slot, prep)
+		return false
+	var stamped := _with_server_stamp(prep["data"])
 	_write_slot_file(slot, stamped, false)
 	_restore_from_dict(stamped)
 	print("[SaveManager] 已从云端恢复存档 (槽位 ", slot, ")")
@@ -837,7 +965,12 @@ func _sync_body(force: bool) -> Dictionary:
 		var save := await _fetch_slot_from_server(slot)
 		if save.is_empty():
 			continue
-		_write_slot_file(slot, _with_server_stamp(save), false)
+		# 云端副本也要过版本闸门：更高版本的云端档不往本地落（不覆盖本地、不计 synced）
+		var prep := _prepare_payload_for_read(save)
+		if not prep.get("ok", false):
+			_reject_payload_read(slot, prep)
+			continue
+		_write_slot_file(slot, _with_server_stamp(prep["data"]), false)
 		synced += 1
 
 	# 云端没有、本地有：自动上传本地，不让本地进度在换设备/清缓存后凭空消失
@@ -887,6 +1020,12 @@ func _upload_local_slot(slot: int) -> bool:
 	var payload := _read_slot_payload(slot)
 	if not _is_valid_payload(payload):
 		return false
+	# 本地档同样过版本闸门：高版本 / 不可迁移的档不得上传覆盖云端
+	var prep := _prepare_payload_for_read(payload)
+	if not prep.get("ok", false):
+		_reject_payload_read(slot, prep)
+		return false
+	payload = prep["data"]
 	payload["slot"] = slot
 	var res = await APIManager.upload_save(payload)
 	if not res.get("error", true):
@@ -915,10 +1054,20 @@ func _load_slot_file(slot: int) -> bool:
 		no_save_found.emit()
 		return false
 
+	# 版本闸门：高版本 / 缺迁移步骤 → 明确拒绝（不回退 .bak、不写本地、不上传）
+	var prep := _prepare_payload_for_read(json)
+	if not prep.get("ok", false):
+		_reject_payload_read(slot, prep)
+		return false
+	json = prep["data"]
+
 	if recovered:
 		# 写入时主档不合法 → 不会用坏的它覆盖 .bak，备份仍完好
 		_write_slot_file(slot, json, false)
 		_notify_backup_recovery(slot)
+	elif bool(prep.get("needs_backfill", false)):
+		# 老档（缺 save_version）或迁移后的档：写回本地补上版本字段，进度内容不动
+		_write_slot_file(slot, json, false)
 
 	_restore_from_dict(json)
 	SystemEventBus.emit_signal("game_loaded")
@@ -947,7 +1096,12 @@ func _load_from_server() -> bool:
 	var save = data.get("save", {})
 	if save.is_empty():
 		return false
-	
+	var prep := _prepare_payload_for_read(save)
+	if not prep.get("ok", false):
+		_reject_payload_read(int(save.get("slot", 0)), prep)
+		return false
+	save = prep["data"]
+
 	# 云端较新才覆盖本地（按服务端时间），避免把进度往回退
 	var local_ms := server_time_ms(last_server_updated_at)
 	var server_ms := server_time_ms(str(save.get("updated_at", "")))
@@ -963,7 +1117,12 @@ func _load_from_server() -> bool:
 
 # ============ 数据恢复 ============
 
-func _restore_from_dict(data: Dictionary) -> void:
+func _restore_from_dict(data: Dictionary) -> bool:
+	var prep := _prepare_payload_for_read(data)
+	if not prep.get("ok", false):
+		last_save_reject_message = str(prep.get("message", "存档版本不兼容，无法读取"))
+		return false
+	data = prep["data"]
 	GameManager.current_case_id = data.get("case_id", "")
 	GameManager.current_scene_id = data.get("scene_id", "")
 	if GameManager and "current_slot" in GameManager:
@@ -1017,6 +1176,7 @@ func _restore_from_dict(data: Dictionary) -> void:
 		KnowledgeBaseSystem.restore_favorites(data["kb_favorites"])
 	if data.has("tools") and ToolSystem:
 		ToolSystem.restore_state(data["tools"])
+	return true
 
 # ============ 存档查询 ============
 

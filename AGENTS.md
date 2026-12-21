@@ -1330,3 +1330,37 @@ MOCK_URL=http://127.0.0.1:5399 GATE_BRANCH=cancel CLOUD_TS=1797470000 LOCAL_TS=1
 - **探针防抖**：`t_autosave_flush` 必须停 `APIManager._probe_timer` 并先等 ~6.5s（让启动期 health 探测的 5s 重试跑完）再 reset mock 计数——否则重试命中 mock 会把 `is_online` 翻成 true → `connectivity_changed` → `SaveManager` 自动 `flush_pending/sync_from_server`，上传计数凭空 +2。
 - **顺带修掉的测试卫生问题**：`t_setting_panel_probe.gd` 会把 `user://settings.cfg` 的 `default_difficulty` 留成 2(HARD) → `test_badge_system` 因「无提示大师」多出一枚徽章而 FAIL。现探针结束时还原原 `default_difficulty` 并 `DifficultyManager.reset_to_default()`。
 - 回归组合：`t_guest_gate` 46/46、`t_save_slot_target` 17/17、`t_logout_reset` 90/90、`t_probe_menu_login` 4/4（退出码 134 是既有 quit 期 signal 11，HEAD 同样复现，断言全过）、`t_probe_login_choice` 全过、`t_setting_panel_probe` OK、CI 31 通过 / 1 跳过 / 0 失败、云端 `game_saves` 保持 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。
+
+## 本地存档原子写入 + save_version 读档闸门（2026-12-20 第二轮）
+
+改动前备份 `backups/atomic_version_20261220/`（`save_manager.gd`，已 gitignore）。
+
+**6. 原子写（`save_manager.gd` `_write_slot_file`）**
+- 流程：`_backup_slot_file()`（旧主档合法才转存 `.bak.json`）→ 清掉可能残留的 `.tmp` → 写 `slot_N.json.tmp` → `flush()` + `get_error()` → **解析校验**（`_read_slot_json(tmp)` 为空即判失败）→ `DirAccess.rename_absolute(tmp, path)` 覆盖主档。
+- `rename_absolute` 在部分平台（Windows）目标已存在会失败 → 失败时先 `remove_absolute(path)` 再重试一次（旧档已在 `.bak`）；仍失败则删 `.tmp` 并返回 `{"error": true}`。
+- 所有失败路径都 `_remove_quiet(tmp)`，主档保持原样；**只有校验通过的临时文件才能顶替主档**。
+- 新增 `slot_tmp_path(slot)`、`_remove_quiet(path)`；探针故障注入 `_fault_inject`（生产恒 `""`）：`"abort"` = 只写一半 tmp 就返回并**留下 tmp**（模拟进程被杀），`"corrupt"` = 截断内容走正常校验路径被拦住。
+- 读档回退 `.bak` 原逻辑保留（`_load_slot_file` / `_read_slot_payload`），主档损坏时恢复并自愈写回主档、发 `slot_recovered_from_backup`。
+
+**7. `save_version` 读档闸门（`save_manager.gd`）**
+- `const CURRENT_SAVE_VERSION := 1`，`var save_version = CURRENT_SAVE_VERSION`（外部 `framework_test` 断言仍为 1），`_build_save_data()` 写 `CURRENT_SAVE_VERSION`。
+- 迁移链 `_migration_steps: Dictionary`（`from_version -> Callable(data) -> data`），API：`register_migration(from, step)` / `clear_migrations()`；**生产链当前为空**。`_read_target_version` 生产恒等于 `CURRENT_SAVE_VERSION`，探针可临时改大验证多级迁移顺序。
+- 统一闸门 `_prepare_payload_for_read(data)` 返回 `{ok, data, reason, message, migrated_from, needs_backfill}`：
+  - 缺 `save_version` → 视为当前兼容版本，`ok` + `needs_backfill`（读档后写回补字段）；
+  - `== 当前` → 直接读；`< 当前` → 逐级 `v..target-1` 走迁移，缺步骤/步骤返回非字典 → 拒绝（可读提示）；
+  - `> 当前` → 拒绝（`reason = future_version`，提示含版本号与「请更新游戏」）。
+- 拒绝统一走 `_reject_payload_read(slot, prep)`：记 `last_save_reject_message` + `print` + 发 `save_version_rejected(slot, message)` 信号 + `UIManager.show_warning`；**不碰任何文件/网络**。
+- 闸门接在：`_load_slot_file`（拒绝时不回退 `.bak`、不写本地）、`_restore_slot_from_server`、`_load_from_server`、`_sync_body`（云端高版本不往本地落、不计 synced）、`_upload_local_slot`（高版本本地档**不上传覆盖云端**）、`_restore_from_dict`（返回 bool，内部再兜一道）。
+- `_upload_local_slot` 通过闸门后用迁移/补字段后的 payload 上传（老档顺带在云端补上版本字段）。
+
+**验证**：`tools/t_atomic_version.gd`（62 断言，哨兵 `ATOMIC_VERSION_OK`，须连 `tools/mock_backend.py 5399`）：
+- 首次正常写（主档可解析、`save_version=CURRENT`、无 `.tmp`、无 `.bak`）→ 第二次写 `.bak` 是上一版；
+- `_fault_inject="abort"`（半截 tmp + 进程被杀）→ `local_failed`、主档逐字节未变、残留 `.tmp` 不可解析、读档仍拿旧数据；残留 `.tmp` 下次写入被清掉；
+- `_fault_inject="corrupt"` → 校验拦住、主档未动、无 `.tmp`；
+- 首次存档失败（无目标 + 半截 tmp）→ 目标不创建、槽位视为不存在、读档读不到坏数据；
+- 人为截断主档 + `.bak` 完好 → 读档恢复旧数据 + 提示 + 主档自愈；
+- 老档缺 `save_version` → 正常读、内容完整、写回补上字段；`save_version=99` → 拒绝 + 提示 + 文件字节不变 + 零上传 + 不污染内存态；云端 v77 → `synced=0`、本地未被覆盖；
+- 迁移链（临时 target=3，注册 0→1→2→3）→ 执行顺序 `[0,1,2]`、字段齐全；缺步骤拒绝且提示含版本号；
+- 当前版本云端档读回不回归。
+- 回归：`t_guest_gate` 46/46、`t_save_slot_target` 17/17、`t_logout_reset` 90/90、`t_server_time_sync` 34/34、`t_autosave_flush` 55/55、`t_probe_menu_login` 4/4（退出码 134 为既有 quit 期 crash）、`t_probe_login_choice` 6/0、`t_setting_panel_probe` OK、`test_badge_system` OK；CI 31/1/0；云端 `game_saves` 仍 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。
+- **探针踩坑**：GDScript lambda 捕获的是**值拷贝**，回调里改外层局部变量无效 → 要用字典/数组当容器带回结果。
