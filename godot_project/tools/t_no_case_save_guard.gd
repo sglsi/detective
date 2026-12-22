@@ -77,7 +77,7 @@ func _run() -> void:
 		api.auth_token = ""
 
 	# 收尾：清掉探针产生的本地档，避免污染开发环境
-	sm.clear_slot(0)
+	sm.clear_slot_local(0)
 
 	print("")
 	if failures.is_empty():

@@ -138,7 +138,7 @@ func _run() -> void:
 	api.is_online = false
 	api.auth_token = ""
 	api.guest_id = ""
-	sm.clear_slot(0)
+	sm.clear_slot_local(0)
 
 	print("")
 	if failures.is_empty():

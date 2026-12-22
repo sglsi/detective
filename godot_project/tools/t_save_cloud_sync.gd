@@ -73,7 +73,7 @@ func _run() -> void:
 	_check("存档上传云端", not up.get("error", true), str(up.get("message", up.get("save_id", ""))))
 
 	# --- 3) 删本地槽位（模拟环境重建），再从云端同步回来 ---
-	save_mgr.clear_slot(0)
+	save_mgr.clear_slot_local(0)
 	_check("本地槽位已清空", not FileAccess.file_exists(save_mgr.slot_path(0)))
 	var sync_res = await save_mgr.sync_from_server(true)
 	_check("sync_from_server 无错误", not sync_res.get("error", true), str(sync_res))
@@ -90,7 +90,7 @@ func _run() -> void:
 		str(local_json.get("star_chains", {})) if local_json is Dictionary else "null")
 
 	# --- 4) 本地缺失时 load_slot 直接从云端恢复 ---
-	save_mgr.clear_slot(0)
+	save_mgr.clear_slot_local(0)
 	var loaded: bool = await save_mgr.load_slot(0)
 	_check("load_slot 云端兜底成功", loaded)
 	_check("读档后游戏状态已恢复", str(root.get_node_or_null("/root/GameManager").current_scene_id) == "scene3",

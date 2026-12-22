@@ -158,9 +158,9 @@ func _run() -> void:
 
 	# ---------- G：在线保存链路回填服务端时间 + 再次同步不重复上传 ----------
 	await _reset({}, T1)
-	sm.clear_slot(0)
-	sm.clear_slot(1)
-	sm.clear_slot(2)
+	sm.clear_slot_local(0)
+	sm.clear_slot_local(1)
+	sm.clear_slot_local(2)
 	gm.current_case_id = "case_saved_now"
 	gm.current_scene_id = "scene1"
 	gm.current_slot = 0
@@ -180,14 +180,14 @@ func _run() -> void:
 
 	# ---------- H：老档（无 server_updated_at / local_dirty）兼容 ----------
 	await _reset({"0": _cloud_row("case_cloud_new", T1, T1)}, T1)
-	sm.clear_slot(0)
+	sm.clear_slot_local(0)
 	_write_json(sm.slot_path(0), {"save_version": 1, "slot": 0, "case_id": "case_legacy_old", "scene_id": "s_old", "timestamp": int(T0 / 1000)})
 	await sm.sync_from_server(true)
 	f = _read_json(sm.slot_path(0))
 	_check(str(f.get("case_id", "")) == "case_cloud_new", "H1 老档（无服务端时间）仍按旧 timestamp 裁决：云端新→覆盖本地", str(f.get("case_id", "")))
 	_check(str(f.get("server_updated_at", "")) == _iso(T1), "H2 老档被云端覆盖后补上服务端时间", str(f.get("server_updated_at", "")))
 	await _reset({"0": _cloud_row("case_cloud_old", T0, T0)}, T1)
-	sm.clear_slot(0)
+	sm.clear_slot_local(0)
 	_write_json(sm.slot_path(0), {"save_version": 1, "slot": 0, "case_id": "case_legacy_new", "scene_id": "s_new", "timestamp": int(T1 / 1000)})
 	await sm.sync_from_server(true)
 	st = await _state()
@@ -202,7 +202,7 @@ func _run() -> void:
 
 	# 清理本机 mock 命名空间
 	for i in 3:
-		sm.clear_slot(i)
+		sm.clear_slot_local(i)
 
 	print("ASSERT pass=", _pass, " fail=", _fail)
 	if _fail == 0:
@@ -221,7 +221,7 @@ func _local_row(case_id: String, ts_ms: int, server_updated_at: String, dirty: b
 
 func _plant_local(slot: int, data: Dictionary) -> void:
 	var sm = root.get_node_or_null("SaveManager")
-	sm.clear_slot(slot)
+	sm.clear_slot_local(slot)
 	_write_json(sm.slot_path(slot), data)
 
 func _reset(cloud: Dictionary, server_now_ms: int) -> void:

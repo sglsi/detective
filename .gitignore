@@ -80,3 +80,4 @@ godot_project/tools/godot/editor_extract/
 /backups/slot_ratelimit_logout_*/
 /backups/server_time_autosave_*/
 /backups/atomic_version_*/
+/backups/p2_retry_await_delete_*/

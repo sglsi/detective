@@ -126,7 +126,7 @@ func _mode_local() -> void:
 	_check(api.get_pending_count() == 0, "队列文件损坏 → 降级为空队列（不崩）")
 
 	# --- clear_slot 连带删备份 ---
-	sm.clear_slot(0)
+	sm.clear_slot_local(0)
 	_check(not FileAccess.file_exists(sm.slot_path(0)) and not FileAccess.file_exists(sm.slot_backup_path(0)),
 		"clear_slot 同时删除主档与备份")
 	_reset_queue()
@@ -200,12 +200,12 @@ func _mode_cloud() -> void:
 
 	var now := int(Time.get_unix_time_from_system())
 	# 本地槽位 2：较旧；云槽位 2：较新
-	sm.clear_slot(2)
+	sm.clear_slot_local(2)
 	sm._write_slot_file(2, {"case_id": "case_local_old", "slot": 2, "timestamp": now - 600, "scene_id": "scene1"}, false)
 	var up = await api.upload_save({"case_id": "case_cloud_new", "slot": 2, "timestamp": now, "scene_id": "scene1"})
 	_check(not up.get("error", true), "隔离库预置一份更新的云端存档")
 	# 本地槽位 1：较新；云端没有
-	sm.clear_slot(1)
+	sm.clear_slot_local(1)
 	sm._write_slot_file(1, {"case_id": "case_local_new", "slot": 1, "timestamp": now + 600, "scene_id": "scene1"}, false)
 
 	var res = await sm.sync_from_server(true)
@@ -227,5 +227,5 @@ func _mode_cloud() -> void:
 	_check(uploaded_hit, "云端无档 + 本地有档 → 自动上传本地")
 	_check(int(res.get("uploaded", 0)) >= 1, "sync 结果回报 uploaded=%d" % int(res.get("uploaded", -1)))
 
-	sm.clear_slot(1)
-	sm.clear_slot(2)
+	sm.clear_slot_local(1)
+	sm.clear_slot_local(2)

@@ -121,7 +121,7 @@ func _run() -> void:
 	await create_timer(6.5).timeout
 	api.is_online = true
 	for i in 3:
-		sm.clear_slot(i)
+		sm.clear_slot_local(i)
 	await _http(HTTPClient.METHOD_POST, mock + "/mock/reset", {"cloud": {}, "server_now_ms": T1})
 	sm._last_auto_save_at = 0
 	sm._last_auto_save_sig = ""
@@ -316,7 +316,7 @@ func _run() -> void:
 
 	# 清理本机 mock 命名空间 + 恢复设置
 	for i in 3:
-		sm.clear_slot(i)
+		sm.clear_slot_local(i)
 	if sm._auto_save_timer != null:
 		sm._auto_save_timer.stop()
 	settings.set_setting("auto_save_enabled", orig_auto)

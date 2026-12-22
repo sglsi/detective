@@ -21,8 +21,18 @@ var base_url: String = "http://127.0.0.1:3000"
 ## 请求超时时间（秒）
 var request_timeout: float = 15.0
 
-## 最大重试次数
+## 最大重试次数（在线单次上传失败后的有限重试次数，见 start_upload_retry）
 var max_retries: int = 2
+
+## 上传重试退避：第 n 次重试前等 RETRY_BASE_DELAY * 2^(n-1)，封顶 RETRY_MAX_DELAY。
+## 间隔不能太短：保存接口限流 200 次/15min，重试风暴会把预算打光。
+const RETRY_BASE_DELAY: float = 3.0
+const RETRY_MAX_DELAY: float = 60.0
+## 退避倍率（探针调小到 0.02，避免真等几十秒；生产恒为 1.0）
+var retry_delay_scale: float = 1.0
+var _upload_retry_running: bool = false
+## 最近一轮重试实际执行的重试次数（诊断与回归断言用）
+var retry_attempts_done: int = 0
 
 ## 是否在线（自动检测）
 var is_online: bool = false
@@ -72,6 +82,10 @@ signal request_completed(endpoint: String, success: bool, data: Dictionary)
 signal auth_expired
 signal network_error(endpoint: String, error: String)
 signal queue_flushed(count: int)
+## 补传/重试上传成功（slot, 服务端 updated_at, 上传 payload 的 timestamp）
+signal upload_retry_succeeded(slot: int, updated_at: String, payload_timestamp: float)
+## 重试次数用尽仍未成功（队列保留，等联网恢复补传）
+signal upload_retry_exhausted(attempts: int, slot: int)
 
 # ============ 生命周期 ============
 
@@ -247,6 +261,10 @@ func post_request(endpoint: String, body: Dictionary, auth: bool = true) -> Dict
 ## 通用 PUT 请求
 func put_request(endpoint: String, body: Dictionary, auth: bool = true) -> Dictionary:
 	return await _perform_request(HTTPClient.METHOD_PUT, endpoint, body, auth)
+
+## 通用 DELETE 请求
+func delete_request(endpoint: String, auth: bool = true) -> Dictionary:
+	return await _perform_request(HTTPClient.METHOD_DELETE, endpoint, {}, auth)
 
 # ============ 统一请求入口（Web / 非 Web 分流） ============
 
@@ -686,6 +704,12 @@ func upload_save(save_data: Dictionary) -> Dictionary:
 	request_completed.emit("upload_save", not response.get("error", true), response)
 	return response
 
+## DELETE /api/saves/slot/:slot — 删除云端某槽位存档（服务端按 user_id + slot 双条件删）
+func delete_save_slot(slot: int) -> Dictionary:
+	var response = await delete_request("/api/saves/slot/" + str(slot))
+	request_completed.emit("delete_save", not response.get("error", true), response)
+	return response
+
 # ============ 案件进度 API ============
 
 ## GET /api/progress/:caseId — 获取案件进度
@@ -809,6 +833,110 @@ func load_pending_queue() -> void:
 	print("[APIManager] 已恢复离线队列: ", pending_requests.size(), " 条",
 		"" if skipped == 0 else "（跳过 %d 条异常记录）" % skipped)
 
+## 失败是否值得重试：无 HTTP 状态码（网络失败 / 超时 / 响应解析失败）与 5xx、429 可重试；
+## 400/401/403/404 等语义性拒绝重试没有意义（401 由 _note_auth_failure 走 auth_expired 流程，
+## 若在此重试就是死循环）。
+func is_retryable_error(res: Dictionary) -> bool:
+	if not res.get("error", false):
+		return false
+	var code := int(res.get("code", 0))
+	if code == 0:
+		return true
+	return code == 429 or code >= 500
+
+## 清掉某槽位的待补传上传项（在线直传成功 / 重试成功 / 不可重试错误后调用）。
+## 不清理的话：旧档留在队列里，下次联网 flush 会把刚存的新档盖回旧内容。
+func drop_pending_upload(slot: int) -> int:
+	var kept: Array[Dictionary] = []
+	var removed := 0
+	for req in pending_requests:
+		if str(req.get("type", "")) == "upload_save":
+			var d = req.get("data", {})
+			if d is Dictionary and int(d.get("slot", 0)) == slot:
+				removed += 1
+				continue
+		kept.append(req)
+	if removed > 0:
+		pending_requests = kept
+		_save_pending_queue()
+		print("[APIManager] 已清除槽位 ", slot, " 的待补传上传项: ", removed, " 条")
+	return removed
+
+## 待补传的 upload_save 槽位列表（重读队列：重试期间玩家又存了新进度，
+## 队列里该项已被 _normalize_queue 去重替换成最新那份，上传的自然是新内容）
+func _pending_upload_slots() -> Array:
+	var slots: Array = []
+	for req in pending_requests:
+		if str(req.get("type", "")) != "upload_save":
+			continue
+		var d = req.get("data", {})
+		if d is Dictionary:
+			var slot := int(d.get("slot", 0))
+			if not slots.has(slot):
+				slots.append(slot)
+	return slots
+
+func _find_pending_upload(slot: int) -> Dictionary:
+	for req in pending_requests:
+		if str(req.get("type", "")) != "upload_save":
+			continue
+		var d = req.get("data", {})
+		if d is Dictionary and int(d.get("slot", 0)) == slot:
+			return req
+	return {}
+
+## 启动一轮有限重试（幂等：已在跑就不重开）。最多 max_retries 次，退避递增；
+## 成功即出队并广播 upload_retry_succeeded；耗尽保留队列项并广播 upload_retry_exhausted。
+func start_upload_retry() -> void:
+	if _upload_retry_running:
+		return
+	if _pending_upload_slots().is_empty():
+		return
+	_upload_retry_running = true
+	retry_attempts_done = 0
+	_run_upload_retry()
+
+func _run_upload_retry() -> void:
+	var attempts := 0
+	var max_attempts := maxi(max_retries, 0)
+	var last_slot := -1
+	while attempts < max_attempts and not _pending_upload_slots().is_empty():
+		var delay: float = minf(RETRY_BASE_DELAY * pow(2.0, float(attempts)), RETRY_MAX_DELAY)
+		delay *= maxf(retry_delay_scale, 0.0)
+		if delay > 0.0:
+			await get_tree().create_timer(delay).timeout
+		if not _has_identity():
+			print("[APIManager] 上传重试中止：当前没有可用身份，待补传队列保留")
+			break
+		if not is_online:
+			print("[APIManager] 上传重试中止：当前离线，待补传队列保留（联网恢复后由 flush_pending 补传）")
+			break
+		attempts += 1
+		retry_attempts_done = attempts
+		for slot in _pending_upload_slots():
+			var req := _find_pending_upload(slot)
+			if req.is_empty():
+				continue
+			last_slot = slot
+			var res = await upload_save(req["data"])
+			if not res.get("error", true):
+				drop_pending_upload(slot)
+				var data = res.get("data", {})
+				upload_retry_succeeded.emit(slot, str(data.get("updated_at", "")), float(req["data"].get("timestamp", 0.0)))
+				print("[APIManager] 重试上传成功 (槽位 ", slot, ")，已移出待补传队列")
+				continue
+			if not is_retryable_error(res):
+				drop_pending_upload(slot)
+				print("[APIManager] 上传返回不可重试错误 (code=", int(res.get("code", 0)),
+					")，已移出待补传队列: ", str(res.get("message", "")))
+				continue
+			print("[APIManager] 重试上传失败 (第 ", attempts, "/", max_attempts,
+				" 次, 槽位 ", slot, "): ", str(res.get("message", "")))
+	_upload_retry_running = false
+	if not _pending_upload_slots().is_empty():
+		print("[APIManager] 上传重试已用尽 (", attempts, "/", max_attempts, ")，队列保留待联网恢复补传")
+		upload_retry_exhausted.emit(attempts, last_slot)
+
 ## 刷新离线队列（网络恢复后自动调用 / 启动补传）
 func flush_pending() -> void:
 	if pending_requests.is_empty():
@@ -841,6 +969,11 @@ func flush_pending() -> void:
 			"upload_save":
 				var rs = await upload_save(req["data"])
 				success = not rs.get("error", true)
+				if success:
+					# 补传成功要让 SaveManager 把槽位状态从 cloud_failed 回写为 synced 并记下服务端时间
+					var rs_data = rs.get("data", {})
+					upload_retry_succeeded.emit(int(req["data"].get("slot", 0)),
+						str(rs_data.get("updated_at", "")), float(req["data"].get("timestamp", 0.0)))
 			"update_progress":
 				var cid: String = str(req["data"].get("case_id", ""))
 				if cid.strip_edges().is_empty():

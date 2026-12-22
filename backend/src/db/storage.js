@@ -26,6 +26,7 @@ class StorageAdapter {
   async listSaves(userId) { throw new Error('not implemented'); }
   async getLatestSave(userId, caseId) { throw new Error('not implemented'); }
   async getSaveSlot(userId, slot) { throw new Error('not implemented'); }
+  async deleteSaveSlot(userId, slot) { throw new Error('not implemented'); }
 
   // --- Progress ---
   async getProgress(userId, caseId) { throw new Error('not implemented'); }
@@ -434,6 +435,13 @@ class SQLiteStorage extends StorageAdapter {
     return this._rowToSave(row);
   }
 
+  // 删除某槽位，返回是否真的删掉了一行。user_id + slot 双条件：只按 slot 删会删到别人的档。
+  async deleteSaveSlot(userId, slot) {
+    const info = this.db.prepare('DELETE FROM game_saves WHERE user_id = ? AND slot = ?')
+      .run(userId, slot);
+    return (info.changes || 0) > 0;
+  }
+
   // --- Progress ---
   _rowToProgress(row) {
     if (!row) return null;
@@ -723,6 +731,17 @@ class SupabaseStorage extends StorageAdapter {
       .eq('user_id', userId).eq('slot', slot).maybeSingle();
     if (error) throw error;
     return this._expandSaveRow(data);
+  }
+
+  // 删除某槽位，返回是否真的删掉了一行（.select('id') 才能拿回被删的行，否则 data 恒为 null）。
+  // service_role 绕过 RLS，所以 user_id 过滤必须显式写上，不能删到别人的档。
+  async deleteSaveSlot(userId, slot) {
+    const supabase = this.getSupabase();
+    const { data, error } = await supabase
+      .from('game_saves').delete()
+      .eq('user_id', userId).eq('slot', slot).select('id');
+    if (error) throw error;
+    return Array.isArray(data) && data.length > 0;
   }
 
   async getProgress(userId, caseId) {

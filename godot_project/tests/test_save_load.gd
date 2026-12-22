@@ -32,7 +32,7 @@ func _run() -> void:
 	print("== 存/读档端到端测试 ==")
 
 	for i in sm.SLOT_COUNT:
-		sm.clear_slot(i)
+		sm.clear_slot_local(i)
 
 	_check("槽位数为 3", sm.SLOT_COUNT == 3, "实际=" + str(sm.SLOT_COUNT))
 	_check("初始无存档", not sm.has_any_save())
@@ -94,7 +94,7 @@ func _run() -> void:
 	_check("current_scene_id=scene2（读档后跳转依据）", gm.current_scene_id == "scene2")
 
 	for i in sm.SLOT_COUNT:
-		sm.clear_slot(i)
+		sm.clear_slot_local(i)
 
 	# --- 用户存档隔离（Req: 各用户存档相互独立）---
 	print("== 用户存档隔离测试 ==")
@@ -107,7 +107,7 @@ func _run() -> void:
 	# 路径隔离只依赖 AuthManager 的登录态与 user_id，这里只设 AuthManager。
 	am.user_data = {"id": "user_11111", "username": "11111"}
 	am.current_auth_state = logged_in
-	for i in sm.SLOT_COUNT: sm.clear_slot(i)
+	for i in sm.SLOT_COUNT: sm.clear_slot_local(i)
 	await sv.request_save("scene1", 3, {"clue_ids": ["wrist"]})
 	_check("用户A保存后可见自己的存档", sm.has_any_save())
 	var a_path: String = sm.slot_path(gm.current_slot)
@@ -130,7 +130,7 @@ func _run() -> void:
 	# 清理两个用户的测试档，恢复游客态
 	for uid in ["user_11111", "user_222222"]:
 		am.user_data = {"id": uid, "username": uid}
-		for i in sm.SLOT_COUNT: sm.clear_slot(i)
+		for i in sm.SLOT_COUNT: sm.clear_slot_local(i)
 	am.user_data = {}
 	am.current_auth_state = guest_state
 

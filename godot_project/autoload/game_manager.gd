@@ -202,12 +202,24 @@ func _sync_cloud_data() -> void:
 ## 判据同 _on_connectivity_changed：注册用户**且确有令牌**才走云端
 ## 未进入案件（主菜单/登录界面）时没有进度可同步：此时存档的 case_id 为空，
 ## 上传会被后端 400 拒绝，且空数据会覆盖本地真实存档。
+## await + 看返回值：原先丢弃 status，云端同步失败时玩家毫无感知。
+var _cloud_save_running: bool = false
+
 func _sync_cloud_save() -> void:
+	if _cloud_save_running:
+		return
 	if is_guest or APIManager == null or not APIManager.has_auth_token() or SaveManager == null:
 		return
 	if _resolved_case_id().is_empty():
 		return
-	SaveManager.save_game()
+	_cloud_save_running = true
+	var res: Dictionary = await SaveManager.save_game()
+	_cloud_save_running = false
+	var status := str(res.get("status", ""))
+	if status == "cloud_failed" or status == "local_failed":
+		print("[GameManager] 云端同步存档失败 (status=", status, "): ",
+			str(res.get("message", res.get("text", ""))))
+		SaveManager.notify_result(res)
 
 # ============ 状态查询 ============
 

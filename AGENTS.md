@@ -1364,3 +1364,51 @@ MOCK_URL=http://127.0.0.1:5399 GATE_BRANCH=cancel CLOUD_TS=1797470000 LOCAL_TS=1
 - 当前版本云端档读回不回归。
 - 回归：`t_guest_gate` 46/46、`t_save_slot_target` 17/17、`t_logout_reset` 90/90、`t_server_time_sync` 34/34、`t_autosave_flush` 55/55、`t_probe_menu_login` 4/4（退出码 134 为既有 quit 期 crash）、`t_probe_login_choice` 6/0、`t_setting_panel_probe` OK、`test_badge_system` OK；CI 31/1/0；云端 `game_saves` 仍 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。
 - **探针踩坑**：GDScript lambda 捕获的是**值拷贝**，回调里改外层局部变量无效 → 要用字典/数组当容器带回结果。
+
+## P2 三项：上传失败有限重试 / save_game() 调用方 await / DELETE 存档接口（2026-12-22）
+
+改动前备份 `backups/p2_retry_await_delete_20261221/`（9 个受影响文件，已 gitignore）。
+
+**1. 在线上传失败入队 + 有限退避重试（`api_manager.gd` + `save_manager.gd`）**
+- `APIManager.is_retryable_error(res)`：`code == 0`（网络失败/超时/解析失败）、`429`、`>= 500` 可重试；`400/401/403/404` 等语义性拒绝**不可重试**（401 仍走 `_note_auth_failure` → `auth_expired`，不死循环）。
+- `SaveManager._save_to_server()` 失败分支：可重试 → `APIManager._queue_request("upload_save", save_data)` + `start_upload_retry()`；不可重试 → 只打日志、**不入队**。两种都返回 `error:true`（`status = cloud_failed`，如实回报）。
+- `start_upload_retry()` / `_run_upload_retry()`：幂等（`_upload_retry_running` 已在跑就不重开）；最多 `max_retries`（默认 2）次，退避 `RETRY_BASE_DELAY(3s) * 2^n` 封顶 `RETRY_MAX_DELAY(60s)`；**每轮重读队列**（`_pending_upload_slots()`/`_find_pending_upload(slot)`），因此重试期间玩家再存档时队列项已被 `_normalize_queue` 去重替换成最新那份，上传的自然是最新内容；成功 → 出队 + 发 `upload_retry_succeeded(slot, updated_at, payload_timestamp)`；不可重试错误 → 出队；耗尽 → 队列项**保留** + 发 `upload_retry_exhausted(attempts, slot)`。
+- `drop_pending_upload(slot)`：直传/补传成功后清掉该槽位残留的旧队列项，否则下次 flush 会把旧档盖回新档（幂等的关键）。
+- `flush_pending()` 的 `upload_save` 成功分支同样发 `upload_retry_succeeded`（联网恢复补传成功也要把状态改回 synced 并记服务端时间）。
+- `SaveManager._on_upload_retry_succeeded`：仅当本地槽位 `timestamp` 与上传 payload 一致（浮点比较，容差 1e-3）才 `_stamp_server_time()`；`last_save_result.status == cloud_failed` 且同槽位时回写为 `synced/synced=true/error=false`。
+- `SaveManager._on_upload_retry_exhausted`：打日志 + `save_sync_failed` + `UIManager.show_warning`（非游客），**状态仍是 cloud_failed**。
+- `_upload_local_slot()` 失败时同样按可重试入队（离线时只入队不启动重试）。
+- 探针可调 `retry_delay_scale`（默认 1.0，探针设 0.02~0.5）与 `retry_attempts_done`（本轮已执行重试次数）。
+
+**2. `save_game()` 调用方 await + 失败反馈**
+- `badge_system.gd _persist()`：`await SaveManager.save_game()` + 防重入 `_persisting`；`synced/queued/blocked` 静默（blocked = 无落盘位置，不是失败），`cloud_failed/local_failed` → `print` + `SaveManager.notify_result(res)`；**不阻塞徽章发放**（`_on_case_completed` 先 `_merge_badges` + 广播再 `_persist()`）。
+- `game_manager.gd _sync_cloud_save()`：`await` + 防重入 `_cloud_save_running`；失败 `print` + `SaveManager.notify_result(res)`。
+- `settings_panel._exit_with_save()` / `side_panel` 存档分支原本已 `await` + `notify_result`，无需改。
+
+**3. `DELETE /api/saves/slot/:slot` + `clear_slot()` 云端删除**
+- 后端 `routes/saves.js` 新增 `DELETE /slot/:slot`（`authRequired`，slot 校验 0..2，`storage.deleteSaveSlot(req.userId, slot)`；`false` → 404，异常 → 500，成功 → `{message, slot, deleted:true}`）。
+- `storage.js`：基类 stub + `SQLiteStorage.deleteSaveSlot`（`DELETE ... WHERE user_id=? AND slot=?`，看 `info.changes`）+ `SupabaseStorage.deleteSaveSlot`（`.delete().eq('user_id').eq('slot').select('id')`，看返回行数；service_role 绕过 RLS 所以 `user_id` 过滤必须显式写）。
+- `APIManager.delete_request(endpoint, auth)` + `delete_save_slot(slot)`（`_web_fetch` 已支持 DELETE；无身份时 `_perform_request` 短路不发请求）。
+- `SaveManager.clear_slot(slot)` 改 **async 返回 Dictionary** `{error, slot, cloud_deleted, cloud_pending, local_deleted, removed_files, message}`：有身份且在线 → **先删云端**（404 视为云端本无此档，继续），非 404 失败 → 返回 `error:true`、**本地不删**、`UIManager.show_warning`；离线但有身份 → 删本地 + 记墓碑 `cloud_pending`；无身份 → 只删本地。
+- 本地删除收口到新函数 `clear_slot_local(slot)`（主档 + `.bak` + `.tmp`，返回删除文件数）。**要模拟「本地缓存丢失、云端还在」的探针/测试必须用它**，`clear_slot` 会把云端一起删掉。
+- 墓碑 `user://pending_slot_deletes.json`（`_pending_cloud_deletes` / `is_pending_cloud_delete` / `_mark_pending_cloud_delete`）：`_sync_body` 开头 `_flush_pending_cloud_deletes()` 补删云端，补删成功/404 才解除墓碑；墓碑未解除的槽位在 sync 里**跳过拉取**（既不复活也不把本地旧档再传上去）；玩家往该槽位存新档时墓碑作废。
+- 既有调用方已按语义改口径：`t_server_time_sync`（`clear_slot_local`，因为要保留 mock 云端）、`t_autosave_flush`/`t_deploy_web_build`/`t_save_cloud_sync`/`t_save_structural_p1`/`t_no_case_save_guard`/`t_save_status_feedback`/`tests/test_save_load.gd` 全部改 `clear_slot_local`。
+- `tools/mock_backend.py` 扩展：`/mock/fault`（`{"upload":[500,429,...],"delete":[500]}` 按序注入状态码）、`DELETE /api/saves/slot/<n>`（Bearer `mock-token-b` → `cloud_b`；其它 Bearer → `cloud`；仅 `X-Guest-ID` → `guests[guest:<id>]`；无身份 → 401；记录到 `state.deletes`）、`/mock/reset` 清 `guests`/`fault`/`deletes`，`/mock/state` 新增 `cloud_b`/`deletes`/`fault`（`cloud` 仍为 `mock_user_a`，兼容既有探针）。
+
+**验证**：`tools/t_p2_retry_delete.gd`（**85 断言**，哨兵 `P2_RETRY_DELETE_OK`，须连 `tools/mock_backend.py 5399`；连跑 3 次 85/0）：
+- A 首次 500 → `cloud_failed` + 入队 + 重试成功 → `synced`、2 次尝试、1 份上传、服务端时间回填 + `local_dirty=false`；
+- B 连续 500 → 恰好重试 `max_retries=2` 次后停止、3 次尝试、仍 `cloud_failed`、队列保留、`upload_retry_exhausted(2)`、有警告、云端 0 份（不假装成功）；
+- E 联网恢复（`connectivity_changed`）→ flush 清空队列、云端拿到该份、状态回 `synced`；
+- C 401 → 不入队、重试 0 次、只发 1 次请求、不启动重试循环；
+- D 重试期间再次保存 → 队列去重为最新、最终云端是最新内容、只成功上传 1 份；
+- F 直传成功清掉旧队列项 → 旧档不会盖回新档；
+- G `clear_slot` → 云端 + 主档/`.bak`/`.tmp` 全删、`exists=false`、`sync_from_server` 后不复活；
+- H 离线删档 → 墓碑 → 联网 sync 补删云端、墓碑解除、槽位仍空；
+- I 云端删除 500 → 返回失败、`local_deleted=false`、本地主档未删、有反馈、不留墓碑；
+- J 越权：B 用户删不掉 A 的槽位（`deletes` 记录 user=`mock_user_b`, existed=false）；裸 DELETE 无身份 → 401；仅游客身份 → 404 且不动账号空间；无身份时 APIManager 短路不发请求；
+- K 徽章持久化失败可感知（await 到 `cloud_failed` + `save_sync_failed`）、防重入（在飞时二次触发只上传 1 次）、标志复位；
+- L `game_manager._sync_cloud_save` 失败可感知 + 反馈 + 标志复位；M 正常路径 synced / 上传 / 无残留队列。
+- 真实后端（SQLite 隔离库 `PORT=3100 SQLITE_PATH=/tmp/p2_verify.db STORAGE_MODE=local`）实测：保存 → DELETE 200 `deleted:true` → 列表空 → 再删 404；B 用户槽位不受影响；slot=9 → 400；无 token → 401。Supabase 模式（`PORT=3101`，用不存在的 `X-Guest-ID` 触发 0 行删除）→ 404 无 PostgREST 报错。
+- 回归：`t_atomic_version` 62/62、`t_autosave_flush` 55/55、`t_server_time_sync` 34/34、`t_guest_gate` OK、`t_save_slot_target` 17/17、`t_logout_reset` 90/90、`t_probe_login_choice` 6/0、`t_probe_menu_login` 4/4（退出码 134 为既有 quit 期 crash）；CI 31/1/0；云端 `game_saves` 仍 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。
+- **已知既有（非本次引入）**：`t_save_status_feedback` / `t_save_structural_p1` / `t_no_case_save_guard` 未设 `auth.current_auth_state = LOGGED_IN`（默认 `GUEST`）→ 存档被游客门禁拦成 `blocked`，在本次改动前就失败，不在 CI 内。
+- 重导 Web 构建：`index.pck` 159,454,280 B @ 2026-12-22 08:48，`inject_pck_version.py 20261222084811`。

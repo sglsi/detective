@@ -39,7 +39,7 @@ func _run() -> void:
 		proxy_base = PROXY_BASE_DEFAULT
 	api.base_url = proxy_base
 	api.is_online = false
-	sm.clear_slot(0)
+	sm.clear_slot_local(0)
 	api.pending_requests.clear()
 	api._save_pending_queue()
 
@@ -53,13 +53,13 @@ func _run() -> void:
 	_check(bool(res.get("synced", false)), "返回 synced=true")
 	_check(api.get_pending_count() == 0, "同步成功不留待传队列（队列 %d）" % api.get_pending_count())
 
-	sm.clear_slot(0)
+	sm.clear_slot_local(0)
 	_check(not bool(sm.get_slot_meta(0).get("exists", true)), "本地槽位已清空（模拟新浏览器/刷新）")
 	var loaded: bool = await sm.load_slot(0)
 	_check(loaded, "刷新后从云端读回存档")
 	_check(str(sm.save_data.get("case_id", "")) == CASE_ID, "读回的存档属于本次案件（case_id=%s）" % str(sm.save_data.get("case_id", "")))
 
-	sm.clear_slot(0)
+	sm.clear_slot_local(0)
 	api.pending_requests.clear()
 	api._save_pending_queue()
 	print("[DEPLOY] PASS=%d FAIL=%d" % [passed, fail])

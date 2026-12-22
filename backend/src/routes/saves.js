@@ -48,6 +48,26 @@ router.get('/slot/:slot', authRequired, async (req, res) => {
   }
 });
 
+// DELETE /api/saves/slot/:slot — 删除指定槽位的云端存档
+// 鉴权与归属校验同 GET：只认 req.userId，storage 层按 user_id + slot 双条件删，
+// 别人的槽位删不到。客户端 clear_slot() 先删云端再删本地，删成功后 sync 不会复活槽位。
+router.delete('/slot/:slot', authRequired, async (req, res) => {
+  try {
+    const slot = parseInt(req.params.slot, 10);
+    if (!Number.isInteger(slot) || slot < 0 || slot > 2) {
+      return res.status(400).json({ error: '无效存档槽位' });
+    }
+    const storage = getStorage();
+    const deleted = await storage.deleteSaveSlot(req.userId, slot);
+    if (!deleted) {
+      return res.status(404).json({ error: '该槽位没有存档' });
+    }
+    res.json({ message: '存档已删除', slot, deleted: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // POST /api/saves — 上传存档（按 user_id + slot 覆盖最新）
 router.post('/', authRequired, async (req, res) => {
   try {

@@ -42,9 +42,26 @@ func _merge_badges(case_id: String) -> Array:
 			newly.append(b)
 	return newly
 
+## 徽章持久化：走 SaveManager 存档流，但必须看返回值（原先不 await 也不看 status，
+## 存档失败等于静默丢徽章）。防重入：存档过程中若又触发 case_completed，直接跳过，
+## 避免两次落盘互相覆盖；且本函数不阻塞徽章发放（调用方 _on_case_completed 已先广播）。
+var _persisting: bool = false
+
 func _persist() -> void:
+	if SaveManager == null or _persisting:
+		return
+	_persisting = true
+	var res: Dictionary = await SaveManager.save_game()
+	_persisting = false
+	var status := str(res.get("status", ""))
+	if status == "synced" or status == "queued":
+		return
+	if status == "blocked":
+		# 主菜单/游客/无进度：徽章本来就没有可落盘的位置，不是失败，不打扰玩家
+		return
+	print("[BadgeSystem] 徽章持久化失败 (status=", status, "): ", str(res.get("message", res.get("text", ""))))
 	if SaveManager:
-		SaveManager.save_game()
+		SaveManager.notify_result(res)
 
 # ---- 查询 API ----
 func get_unlocked_badges() -> Dictionary:

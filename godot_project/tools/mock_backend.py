@@ -8,11 +8,17 @@
   GET  /api/saves             -> {"saves":[...],"count":n}
   GET  /api/saves/slot/<n>    -> {"save":{...}} / 404
   POST /api/saves             -> {"message","save_id","updated_at"}
+  DELETE /api/saves/slot/<n>  -> {"message","slot","deleted":true} / 404 / 401
   POST /api/auth/guest        -> {"guest_id":...}
   GET/POST /api/progress/*    -> {"progress":{}}
 控制面（只给探针用）：
-  POST /mock/reset            -> 重设云端 + 清空请求日志
-  GET  /mock/state            -> {"seq","log","cloud","uploads"}
+  POST /mock/reset            -> 重设云端 + 清空请求日志/上传/删除记录 + 故障队列
+  POST /mock/fault            -> {"upload":[500,500],"delete":[500]} 依次返回这些状态码
+  GET  /mock/state            -> {"seq","log","cloud","cloud_b","uploads","deletes","fault"}
+
+云空间：默认所有请求都落到 mock_user_a 的 cloud（兼容既有探针的 st["cloud"]）；
+`Authorization: Bearer mock-token-b` 走 mock_user_b 的独立 cloud_b，用于越权用例。
+DELETE 额外按完整身份判定：Bearer → 对应用户；只有 X-Guest-ID → guest:<id>；都没有 → 401。
 """
 import datetime
 import json
@@ -20,8 +26,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-STATE = {"cloud": {}, "log": [], "uploads": [], "seq": 0,
-         "server_now_ms": 0, "server_writes": 0}
+STATE = {"cloud": {}, "cloud_b": {}, "guests": {}, "log": [], "uploads": [], "deletes": [],
+         "fault": {}, "seq": 0, "server_now_ms": 0, "server_writes": 0}
 LOCK = threading.Lock()
 
 
@@ -41,6 +47,15 @@ def _iso_from_ts(ts):
 def _cloud_updated_at(payload):
     """云端行的服务端时间：优先行内 updated_at，缺失则按 timestamp 合成（老数据兼容）。"""
     return payload.get("updated_at") or _iso_from_ts(int(payload.get("timestamp", 0)))
+
+
+def _fault_code(kind):
+    """按序取出一个注入的故障状态码（无则 0 = 正常处理）。"""
+    with LOCK:
+        q = STATE["fault"].get(kind) or []
+        if q:
+            return int(q.pop(0))
+    return 0
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -80,13 +95,35 @@ class Handler(BaseHTTPRequestHandler):
                 "ts": body.get("timestamp") if isinstance(body, dict) else None,
             })
 
+    def _bearer(self):
+        auth = self.headers.get("Authorization") or ""
+        if auth.startswith("Bearer "):
+            return auth[len("Bearer "):].strip()
+        return ""
+
+    def _cloud_key(self):
+        """GET/POST 用：只有明确带 mock-token-b 才切到 B 空间（其余保持 A，兼容既有探针）。"""
+        return "cloud_b" if self._bearer() == "mock-token-b" else "cloud"
+
+    def _auth_user(self):
+        """DELETE 用：按完整身份判定归属，无任何身份返回 None（→ 401）。"""
+        tok = self._bearer()
+        if tok:
+            return "mock_user_b" if tok == "mock-token-b" else "mock_user_a"
+        gid = (self.headers.get("X-Guest-ID") or "").strip()
+        if gid:
+            return "guest:" + gid
+        return None
+
     # ---------- GET ----------
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/mock/state":
             with LOCK:
                 self._send(200, {"seq": STATE["seq"], "log": STATE["log"],
-                                 "cloud": STATE["cloud"], "uploads": STATE["uploads"],
+                                 "cloud": STATE["cloud"], "cloud_b": STATE["cloud_b"],
+                                 "uploads": STATE["uploads"], "deletes": STATE["deletes"],
+                                 "fault": STATE["fault"],
                                  "server_now_ms": STATE["server_now_ms"]})
             return
         if path == "/api/health":
@@ -100,9 +137,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/saves":
             self._record("GET", path, {})
+            key = self._cloud_key()
             with LOCK:
                 saves = []
-                for slot, p in sorted(STATE["cloud"].items(), key=lambda kv: int(kv[0])):
+                for slot, p in sorted(STATE[key].items(), key=lambda kv: int(kv[0])):
                     saves.append({
                         "slot": int(slot),
                         "case_id": p.get("case_id", ""),
@@ -120,8 +158,9 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self._send(400, {"error": "bad slot"})
                 return
+            key = self._cloud_key()
             with LOCK:
-                payload = STATE["cloud"].get(str(slot))
+                payload = STATE[key].get(str(slot))
             if payload is None:
                 self._send(404, {"error": "该槽位没有存档"})
             else:
@@ -147,13 +186,29 @@ class Handler(BaseHTTPRequestHandler):
                     row = dict(v)
                     row.setdefault("updated_at", _cloud_updated_at(row))
                     cloud[str(k)] = row
+                cloud_b = {}
+                for k, v in (body.get("cloud_b") or {}).items():
+                    row = dict(v)
+                    row.setdefault("updated_at", _cloud_updated_at(row))
+                    cloud_b[str(k)] = row
                 STATE["cloud"] = cloud
+                STATE["cloud_b"] = cloud_b
+                STATE["guests"] = {}
                 STATE["log"] = []
                 STATE["uploads"] = []
+                STATE["deletes"] = []
+                STATE["fault"] = {k: list(v) for k, v in (body.get("fault") or {}).items()}
                 STATE["seq"] = 0
                 STATE["server_now_ms"] = int(body.get("server_now_ms") or 0)
                 STATE["server_writes"] = 0
             self._send(200, {"ok": True})
+            return
+        if path == "/mock/fault":
+            with LOCK:
+                for kind in ("upload", "delete"):
+                    if kind in body:
+                        STATE["fault"][kind] = [int(c) for c in (body.get(kind) or [])]
+            self._send(200, {"ok": True, "fault": STATE["fault"]})
             return
         if path == "/api/auth/login":
             self._record("POST", path, body)
@@ -170,7 +225,12 @@ class Handler(BaseHTTPRequestHandler):
             if not body.get("case_id"):
                 self._send(400, {"error": "缺少 case_id"})
                 return
+            code = _fault_code("upload")
+            if code:
+                self._send(code, {"error": "模拟上传故障 %d" % code})
+                return
             slot = str(int(body.get("slot", 0)))
+            key = self._cloud_key()
             with LOCK:
                 # 服务端权威时间：真实后端是 new Date().toISOString()，这里同样由服务端生成，
                 # server_now_ms 仅用于让探针能确定性地控制服务端时钟。
@@ -182,7 +242,7 @@ class Handler(BaseHTTPRequestHandler):
                 updated_at = _iso(now_ms)
                 row = dict(body)
                 row["updated_at"] = updated_at
-                STATE["cloud"][slot] = row
+                STATE[key][slot] = row
                 STATE["uploads"].append({"slot": int(slot),
                                          "case_id": body.get("case_id"),
                                          "timestamp": body.get("timestamp"),
@@ -198,7 +258,43 @@ class Handler(BaseHTTPRequestHandler):
             self._record("POST", path, body)
             self._send(200, {"message": "ok"})
             return
-        self._record("POST", path, body)
+        self._record("POST", path, {})
+        self._send(404, {"error": "not found"})
+
+    # ---------- DELETE ----------
+    def do_DELETE(self):
+        path = self.path.split("?")[0]
+        if path.startswith("/api/saves/slot/"):
+            self._record("DELETE", path, {})
+            user = self._auth_user()
+            if user is None:
+                self._send(401, {"error": "未提供认证令牌"})
+                return
+            try:
+                slot = int(path.rsplit("/", 1)[1])
+            except ValueError:
+                self._send(400, {"error": "bad slot"})
+                return
+            code = _fault_code("delete")
+            if code:
+                self._send(code, {"error": "模拟删除故障 %d" % code})
+                return
+            with LOCK:
+                if user == "mock_user_b":
+                    space = STATE["cloud_b"]
+                elif user.startswith("guest:"):
+                    space = STATE["guests"].setdefault(user, {})
+                else:
+                    space = STATE["cloud"]
+                existed = str(slot) in space
+                space.pop(str(slot), None)
+                STATE["deletes"].append({"user": user, "slot": slot, "existed": existed})
+            if not existed:
+                self._send(404, {"error": "该槽位没有存档"})
+                return
+            self._send(200, {"message": "存档已删除", "slot": slot, "deleted": True})
+            return
+        self._record("DELETE", path, {})
         self._send(404, {"error": "not found"})
 
 

@@ -328,11 +328,112 @@ func pick_auto_slot() -> int:
 			oldest_slot = i
 	return oldest_slot
 
-## 删除指定槽位存档（备份一并删除：否则清空后读档会从备份回退，看起来像删不掉）
-func clear_slot(slot: int) -> void:
-	for path in [slot_path(slot), slot_backup_path(slot)]:
+## 删除指定槽位存档（云端 + 本地主档 / .bak / .tmp 一起删）。
+## 顺序必须是「先删云端，成功后才删本地」：反过来一旦云端删除失败，本地已经清空，
+## 下次 sync 会把云端那份拉回来，看起来像删不掉。
+## 返回 {"error", "slot", "cloud_deleted", "cloud_pending", "local_deleted", "message"}。
+## 无身份（游客/未登录）：云端没有归属空间可删，只删本地。
+## 有身份但离线：先删本地并记下墓碑，联网后由 sync 补删云端（否则云端会复活该槽位）。
+func clear_slot(slot: int) -> Dictionary:
+	if slot < 0 or slot >= SLOT_COUNT:
+		return {"error": true, "slot": slot, "cloud_deleted": false, "cloud_pending": false,
+			"local_deleted": false, "message": "无效存档槽位: " + str(slot)}
+	var cloud_deleted := false
+	var cloud_pending := false
+	if APIManager != null and APIManager.has_identity():
+		if APIManager.is_online:
+			var res = await APIManager.delete_save_slot(slot)
+			# 404 = 云端本来就没有这份档（离线存下、还没上传成功过）→ 不算失败，继续删本地
+			if res.get("error", true) and int(res.get("code", 0)) != 404:
+				var msg := str(res.get("message", "云端存档删除失败"))
+				print("[SaveManager] 清除槽位失败 (槽位 ", slot, "): ", msg)
+				if UIManager:
+					UIManager.show_warning("删除存档失败：" + msg)
+				return {"error": true, "slot": slot, "cloud_deleted": false, "cloud_pending": false,
+					"local_deleted": false, "message": msg}
+			cloud_deleted = not res.get("error", true)
+			_mark_pending_cloud_delete(slot, false)
+		else:
+			_mark_pending_cloud_delete(slot, true)
+			cloud_pending = true
+	var removed := clear_slot_local(slot)
+	var msg := "存档已删除"
+	if cloud_pending:
+		msg = "已删除本地存档；当前离线，云端存档将在联网后删除"
+	print("[SaveManager] 已清除槽位 ", slot, "（本地 ", removed, " 个文件，云端删除=", cloud_deleted,
+		"，待补删=", cloud_pending, "）")
+	return {"error": false, "slot": slot, "cloud_deleted": cloud_deleted, "cloud_pending": cloud_pending,
+		"local_deleted": removed > 0, "removed_files": removed, "message": msg}
+
+## 只删本地槽位文件（主档 + .bak + .tmp）。返回删掉的文件数。
+## 模拟「本地缓存丢失但云端还在」的场景（如环境重建）时用它，不要用 clear_slot。
+func clear_slot_local(slot: int) -> int:
+	var removed := 0
+	for path in [slot_path(slot), slot_backup_path(slot), slot_tmp_path(slot)]:
 		if FileAccess.file_exists(path):
-			DirAccess.remove_absolute(path)
+			if DirAccess.remove_absolute(path) == OK:
+				removed += 1
+	return removed
+
+## 待补删云端的槽位墓碑（持久化）：离线删档后本地已经没了，若不记下来，
+## 下次 sync 会把云端那份拉回来复活槽位。
+const PENDING_DELETE_PATH: String = "user://pending_slot_deletes.json"
+var _pending_cloud_deletes: Array[int] = []
+
+func _load_pending_cloud_deletes() -> void:
+	_pending_cloud_deletes.clear()
+	if not FileAccess.file_exists(PENDING_DELETE_PATH):
+		return
+	var f := FileAccess.open(PENDING_DELETE_PATH, FileAccess.READ)
+	if f == null:
+		return
+	var text := f.get_as_text()
+	f.close()
+	var parser := JSON.new()
+	if parser.parse(text) != OK or not parser.data is Array:
+		push_warning("[SaveManager] 待补删槽位记录损坏，已忽略: " + PENDING_DELETE_PATH)
+		return
+	for v in parser.data:
+		var s := int(v)
+		if s >= 0 and s < SLOT_COUNT and not _pending_cloud_deletes.has(s):
+			_pending_cloud_deletes.append(s)
+
+func _save_pending_cloud_deletes() -> void:
+	if _pending_cloud_deletes.is_empty():
+		_remove_quiet(PENDING_DELETE_PATH)
+		return
+	var f := FileAccess.open(PENDING_DELETE_PATH, FileAccess.WRITE)
+	if f == null:
+		push_warning("[SaveManager] 待补删槽位记录写盘失败: " + PENDING_DELETE_PATH)
+		return
+	f.store_string(JSON.stringify(_pending_cloud_deletes))
+	f.close()
+
+func _mark_pending_cloud_delete(slot: int, pending: bool) -> void:
+	if pending:
+		if not _pending_cloud_deletes.has(slot):
+			_pending_cloud_deletes.append(slot)
+	else:
+		_pending_cloud_deletes.erase(slot)
+	_save_pending_cloud_deletes()
+
+func is_pending_cloud_delete(slot: int) -> bool:
+	return _pending_cloud_deletes.has(slot)
+
+## 把墓碑里记下的槽位在云端真删掉。删成功/云端本就没有(404)才解除墓碑；
+## 删除失败则保留墓碑并跳过该槽位的拉取，避免云端旧档复活已删的槽位。
+func _flush_pending_cloud_deletes() -> void:
+	if _pending_cloud_deletes.is_empty():
+		return
+	if APIManager == null or not APIManager.is_online or not APIManager.has_identity():
+		return
+	for slot in _pending_cloud_deletes.duplicate():
+		var res = await APIManager.delete_save_slot(slot)
+		if not res.get("error", true) or int(res.get("code", 0)) == 404:
+			_mark_pending_cloud_delete(slot, false)
+			print("[SaveManager] 已补删云端槽位 ", slot)
+		else:
+			print("[SaveManager] 补删云端槽位失败 (槽位 ", slot, "): ", str(res.get("message", "")))
 
 # ============ 生命周期 ============
 
@@ -344,6 +445,9 @@ func _ready() -> void:
 	# 连接网络状态变化
 	if APIManager:
 		APIManager.connectivity_changed.connect(_on_connectivity_changed)
+		APIManager.upload_retry_succeeded.connect(_on_upload_retry_succeeded)
+		APIManager.upload_retry_exhausted.connect(_on_upload_retry_exhausted)
+	_load_pending_cloud_deletes()
 
 	# 启动后拉一次云端存档，把云端较新的槽位写回本地缓存。
 	# 本地缓存（Web 端 IndexedDB）会随环境重建/换设备消失，
@@ -437,6 +541,9 @@ func save_to_slot(slot: int) -> Dictionary:
 	var local_res = _write_slot_file(slot, save_data)
 	if local_res.get("error", true):
 		return _status_result(STATUS_LOCAL_FAILED, local_res, str(local_res.get("message", "本地存档写入失败")))
+	# 该槽位此前被离线删过档：玩家又往这里存了新进度 → 墓碑作废（否则联网补删会把新档删掉）
+	if is_pending_cloud_delete(slot):
+		_mark_pending_cloud_delete(slot, false)
 
 	# 2) 有可用身份（登录令牌 **或** 游客 ID）时同步到云端（仅作镜像，失败不影响本地）。
 	#    ⚠️ 判据必须是 has_identity() 而不是「非游客」：客户端可能处于
@@ -798,11 +905,21 @@ func _save_to_server() -> Dictionary:
 
 	if result.get("error", true):
 		var msg := str(result.get("message", "存档同步失败"))
+		# 可重试错误（网络失败/超时/5xx/429）入队并做有限次退避重试，不再"失败一次就丢"；
+		# 400/401/403 等语义性拒绝不入队（401 由 APIManager 清令牌走 auth_expired 流程）。
+		if APIManager.is_retryable_error(result):
+			APIManager._queue_request("upload_save", save_data)
+			APIManager.start_upload_retry()
+			print("[SaveManager] 云端同步失败（可重试，已入队重试）: ", msg)
+		else:
+			print("[SaveManager] 云端同步失败（不可重试，不入队）: ", msg)
 		save_sync_failed.emit(msg)
 		return {"error": true, "queued": false, "synced": false, "message": msg}
 
 	var data = result.get("data", {})
 	last_save_id = data.get("save_id", "")
+	# 直传成功：清掉该槽位可能残留的待补传项，否则下次 flush 会把旧档盖回新档
+	APIManager.drop_pending_upload(int(save_data.get("slot", 0)))
 
 	print("[SaveManager] 云端存档已同步: ", last_save_id)
 	SystemEventBus.emit_signal("game_saved", last_save_id, last_save_timestamp)
@@ -810,6 +927,41 @@ func _save_to_server() -> Dictionary:
 	return {"error": false, "queued": false, "synced": true,
 		"save_id": last_save_id, "timestamp": last_save_timestamp,
 		"updated_at": str(data.get("updated_at", ""))}
+
+## 重试/补传上传成功：把槽位状态从 cloud_failed 如实回写为 synced 并记下服务端时间。
+## 仅当本地槽位仍是这次上传的那份（timestamp 相同）才回填——本地已被更新进度覆盖时，
+## 旧上传的服务端时间不能盖到新档上（否则新档被误判为已同步）。
+func _on_upload_retry_succeeded(slot: int, updated_at: String, payload_timestamp: float) -> void:
+	var local := _read_slot_json(slot_path(slot))
+	if local.is_empty():
+		return
+	if absf(float(local.get("timestamp", 0.0)) - payload_timestamp) > 0.001:
+		print("[SaveManager] 补传成功但本地槽位已是更新内容，不回填服务端时间 (槽位 ", slot, ")")
+		return
+	if not updated_at.is_empty():
+		_stamp_server_time(slot, updated_at)
+		last_server_updated_at = updated_at
+	if not last_save_result.is_empty() \
+			and str(last_save_result.get("status", "")) == STATUS_CLOUD_FAILED \
+			and int(last_save_result.get("slot", -1)) == slot:
+		var fixed := last_save_result.duplicate()
+		fixed["status"] = STATUS_SYNCED
+		fixed["synced"] = true
+		fixed["queued"] = false
+		fixed["error"] = false
+		fixed["text"] = status_text(STATUS_SYNCED)
+		if not updated_at.is_empty():
+			fixed["server_updated_at"] = updated_at
+		last_save_result = fixed
+	print("[SaveManager] 补传成功，槽位状态回到 synced (槽位 ", slot, ")")
+
+## 重试耗尽：如实告知，不假装成功（状态仍是 cloud_failed，队列保留待联网恢复补传）
+func _on_upload_retry_exhausted(attempts: int, slot: int) -> void:
+	var msg := "云端同步失败：已重试 %d 次仍未成功，联网后会自动补传" % attempts
+	print("[SaveManager] ", msg, " (槽位 ", slot, ")")
+	save_sync_failed.emit(msg)
+	if UIManager and not is_guest_blocked():
+		UIManager.show_warning(msg)
 
 ## 把服务端权威时间写回本地槽位并清掉 dirty 标记（不上传、不发事件）。
 ## 存档里的 timestamp 仍是客户端时间（老档/展示兼容），裁决一律用 server_updated_at。
@@ -871,6 +1023,9 @@ func load_slot_from_cloud(slot: int) -> bool:
 func _fetch_slot_from_server(slot: int) -> Dictionary:
 	if not APIManager or not APIManager.is_online or not APIManager.has_identity():
 		return {}
+	# 该槽位已被玩家删除、只是云端还没来得及删（离线删档）→ 不许拉回来复活
+	if is_pending_cloud_delete(slot):
+		return {}
 	var res = await APIManager.get_save_slot(slot)
 	if res.get("error", true):
 		return {}
@@ -931,6 +1086,9 @@ func _sync_body(force: bool) -> Dictionary:
 	if not force and _last_sync_time > 0 and now - _last_sync_time < SYNC_THROTTLE_SEC:
 		return {"error": false, "synced": 0, "cached": true}
 
+	# 离线删档留下的墓碑先在云端真删掉：否则下面会把云端那份拉回来复活槽位
+	await _flush_pending_cloud_deletes()
+
 	var res = await APIManager.get_save_list()
 	if res.get("error", true):
 		return res
@@ -949,6 +1107,9 @@ func _sync_body(force: bool) -> Dictionary:
 		if slot < 0 or slot >= SLOT_COUNT:
 			continue
 		remote_slots[slot] = true
+		# 墓碑没补删成功（云端仍在）时跳过该槽位：既不能拉回来复活，也不能把本地旧档再传上去
+		if is_pending_cloud_delete(slot):
+			continue
 		var remote_updated := str(s.get("updated_at", ""))
 		var local_meta := get_slot_meta(slot)
 		if local_meta.get("exists", false):
@@ -1032,11 +1193,14 @@ func _upload_local_slot(slot: int) -> bool:
 		var su := str(res.get("data", {}).get("updated_at", ""))
 		if not su.is_empty():
 			_stamp_server_time(slot, su)
+		APIManager.drop_pending_upload(slot)
 		print("[SaveManager] 本地存档已上传云端 (槽位 ", slot, ")")
 		return true
 	var msg := str(res.get("message", "存档上传失败"))
-	if not APIManager.is_online:
+	if not APIManager.is_online or APIManager.is_retryable_error(res):
 		APIManager._queue_request("upload_save", payload)
+		if APIManager.is_online:
+			APIManager.start_upload_retry()
 	else:
 		save_sync_failed.emit(msg)
 	return false
