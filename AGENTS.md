@@ -1412,3 +1412,48 @@ MOCK_URL=http://127.0.0.1:5399 GATE_BRANCH=cancel CLOUD_TS=1797470000 LOCAL_TS=1
 - 回归：`t_atomic_version` 62/62、`t_autosave_flush` 55/55、`t_server_time_sync` 34/34、`t_guest_gate` OK、`t_save_slot_target` 17/17、`t_logout_reset` 90/90、`t_probe_login_choice` 6/0、`t_probe_menu_login` 4/4（退出码 134 为既有 quit 期 crash）；CI 31/1/0；云端 `game_saves` 仍 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。
 - **已知既有（非本次引入）**：`t_save_status_feedback` / `t_save_structural_p1` / `t_no_case_save_guard` 未设 `auth.current_auth_state = LOGGED_IN`（默认 `GUEST`）→ 存档被游客门禁拦成 `blocked`，在本次改动前就失败，不在 CI 内。
 - 重导 Web 构建：`index.pck` 159,454,280 B @ 2026-12-22 08:48，`inject_pck_version.py 20261222084811`。
+
+## P2 三项：CORS 缺 X-Guest-ID / 校验和与 512KB 上限 / 跨标签页独占锁（2026-12-23）
+
+**1. CORS 预检头（item 3）**
+- `backend/src/server.js`：`cors({ methods: ['GET','POST','PUT','DELETE'], allowedHeaders: ['Content-Type','Authorization','X-Guest-ID'] })`。原先 `allowedHeaders` 只有前两项 → 游客请求带 `X-Guest-ID` 的预检会被浏览器拦；`methods` 本来就含 DELETE（新增 DELETE 接口时别把它删掉）。
+- `proxy_server.py` / `serve_web.py` 的转发头列表补 `Access-Control-Request-Method`、`Access-Control-Request-Headers`（否则经 5000 代理的预检拿不到这两项，代理侧也会把预检做残）。
+- 实测（隔离后端 3100 + 代理 5080）：`curl -X OPTIONS /api/saves` 带 `Access-Control-Request-Method: DELETE` + `Access-Control-Request-Headers: x-guest-id,authorization,content-type` → 204，响应头 `Access-Control-Allow-Methods: GET,POST,PUT,DELETE`、`Access-Control-Allow-Headers: Content-Type,Authorization,X-Guest-ID`（直连与经代理一致；经代理时 ACAO 会出现重复行，浏览器忽略重复，无害）。
+
+**2. 存档校验和 + 512KB 大小上限（item 2）**
+- 客户端 `save_manager.gd`：
+  - `MAX_SAVE_BYTES = 512 * 1024`（与后端 `routes/saves.js` 的 `MAX_SAVE_BYTES` 同值，改一边必须改另一边）。
+  - `_canonical_json(v)`：字典 key 按 `str(k)` 排序、数字统一 `"%.3f"`、字符串 `JSON.stringify` → `compute_checksum(payload)` = 去掉 `checksum` 后的规范化 JSON 的 SHA-256 hex（`payload["checksum"]`）。
+  - **数字精度坑（必读）**：Godot `JSON.stringify` 只保留约 14 位有效数字，1.7e9 量级（Unix 秒）的 float 经文本往返后末位会抖 → 用 `"%.6f"` 做规范化时写前/读回后的哈希会对不上（`t_atomic_version` 当场 15 条挂）。解法是 `seal_payload()` 先 `_normalize_numbers()` 把 float 原地 `snappedf(v, 0.001)` 到 3 位小数（文本能精确复现的精度），再用 `"%.3f"` 规范化。**任何改校验和/规范化逻辑的改动都要跑 round-trip 自检**。
+  - `seal_payload(payload)` 是写盘/上传前的唯一封口（`_write_slot_file`、`_upload_local_slot` 都调）；`_stamp_server_time` 改内容后重写会自动重算。
+  - 读档：`_load_slot_file` 判定顺序 **版本闸门 → 校验和 → `.bak` 回退**（高版本档必须报版本提示，不能被当成损坏去回退）。主档校验和不符 → 按损坏走 `.bak`；`.bak` 也不符/缺失 → `no_save_found`，绝不把坏档载入。
+  - **老档（无 `checksum`）视为无校验放行**，`_prepare_payload_for_read` 的 `needs_backfill` 已含「缺 checksum」→ 读档后补算写回，内容不动。
+  - `_read_slot_payload` / `_backup_slot_file` / 写后校验统一用 `_is_readable_payload`（可解析 + case_id 非空 + 校验和自洽）。
+  - 云端：`_restore_slot_from_server` / `_load_from_server` / `_sync_body` 在版本闸门后调 `_cloud_payload_corrupt(slot, save)`（校验和不符 → 告警 + `save_checksum_failed` 信号 + `last_checksum_error`，**本地不写、也不把本地传上去覆盖云端**）。
+  - 大小上限：`_write_slot_file` 在 `_backup_slot_file` 之前按 `text.to_utf8_buffer().size() > MAX_SAVE_BYTES` 拒绝（返回「存档内容过大（xxKB，上限 512KB），已拒绝保存」，不写盘不上传）；`payload_bytes()` 用 compact JSON 字节数。
+  - 服务端 `routes/saves.js` POST `/` 校验 `Buffer.byteLength(JSON.stringify(saveData)) > MAX_SAVE_BYTES` → 413 `{error:"存档数据过大（600KB，上限 512KB）"}`（在 case_id 校验之后；>1MB 的由 `express.json` 的 1MB 兜底也回 413）。
+  - 注：真实库里最大存档约 6.8KB，512KB 余量充足；`_write_slot_file` 只改 0.001 秒精度（时间戳/评分），业务无感知。
+- **已知既有行为（非本次引入）**：`synced` 保存成功后 `_stamp_server_time` 会把主档再写一遍，于是 `.bak` 与主档同内容（`t_atomic_version` 走离线保存所以仍能看到「上一版」）。回退能力不受影响（同内容也可恢复），只是 `.bak` 不再是「上一版」。
+
+**3. 跨标签页独占锁（item 1）**
+- `save_manager.gd`：`TAB_LOCK_NAME = "detective_save_lock"`、`TAB_BLOCKED_TEXT = "已在另一个标签页打开，本页不会保存进度"`、`tab_lock_state`（`pending|held|unavailable|unsupported`）、`last_tab_block_message`、信号 `save_blocked_by_tab`。
+- `_install_web_tab_lock()`（`_ready()` 里调用）：非 Web 平台（`OS.has_feature("web")` 为假）直接 return → 不报错、不装 Timer；Web 下用 `JavaScriptBridge.eval` 调 `navigator.locks.request("detective_save_lock", {ifAvailable:true}, cb)`，抢到 → `window.__cozeSaveLockState='held'` 并返回永不 resolve 的 Promise（持锁到页面卸载，浏览器自动释放）；抢不到 → `'unavailable'`；`navigator.locks` 不存在 → `'unsupported'`（优雅降级，不启用锁）。
+- `_poll_web_tab_lock()`（0.3s Timer）读 `window.__cozeSaveLockState` → `_apply_tab_lock_state(state)`：进入 `unavailable` 时打印 + `save_blocked_by_tab` 信号 + `UIManager.show_warning(TAB_BLOCKED_TEXT)`（只发一次，**不重试抢锁**，避免两页来回抢）；同时把 Godot 侧确认的状态写到 `window.__cozeTabLock`（浏览器端排查 / playwright 探针读它）。
+- 只读闸门 `is_write_blocked_by_tab()` 覆盖所有写路径：`save_to_slot`（→ `STATUS_BLOCKED` + 提示）、`auto_save` / `web_flush_save` / `save_before_exit`（→ `skipped, reason:"other_tab"`）、`clear_slot`（error + 提示）、`sync_from_server`（`skipped, reason:"other_tab"`）、`_write_slot_file` / `_upload_local_slot` / `_save_to_server`（底层也拦住）。
+- 探针注入点：`_tab_lock_state_override`（`"unavailable"` 可模拟被占；置空恢复真实状态）。
+
+**验证**
+- 新探针 `tools/t_p2_checksum_tablock.gd`（**76 断言**，哨兵 `P2_CHECKSUM_TABLOCK_OK`，连 `tools/mock_backend.py 5399`，连跑 2 次 76/0）：
+  - A 本地档带 64 位 checksum 且自洽；key 乱序 + int→float（模拟云端 jsonb 往返）校验仍通过；
+  - B 篡改主档一字段 → 校验和不符 → 读档走 `.bak` 回退拿到旧数据 + `slot_recovered_from_backup` 提示 + 主档自愈 + `.bak` 未被坏档覆盖；
+  - C 无 checksum 老档放行、正常读档、读后补算写回、再次读档不改写；
+  - D 无 `.bak` 且被篡改 → 读档失败 + `no_save_found`，坏内容不进游戏状态；
+  - E 云端校验和不符 → `sync_from_server` 不落本地、不上传覆盖、云端原样、`save_checksum_failed` + 告警、`load_slot_from_cloud` 拒绝；云端为空时本地仍能正常上传；
+  - F 超限（600KB / 520KB）→ 客户端拒绝 + 文案含「过大」+ 原档未动 + 零上传；480KB 正常写；`payload_bytes` 口径一致；
+  - G 非 Web 平台 `tab_lock_state="unsupported"` 不报错不装 Timer；`unavailable` 时保存/自动存档/切后台/退出前/删档/sync/底层写盘/上传全部被拦且本地与云端零写入；`_apply_tab_lock_state("unavailable")` 只告警一次；恢复 `held` 后保存恢复且校验和自洽。
+- playwright（chromium headless，同一 context 开两页 `http://127.0.0.1:5080/index.html`）：页 1 `__cozeSaveLockState=held` / `__cozeTabLock=held`；页 2 两者都 `unavailable`、控制台有「已在另一个标签页打开，本页不会保存进度」、**零 `/api/saves` 请求**；关掉页 1 后刷新页 2 → 两者都变 `held`。
+- 服务端 413 实测（隔离后端 3100，`X-Guest-ID` 游客）：600KB → `413 {"error":"存档数据过大（600KB，上限 512KB）"}`；2KB → 200。
+- 回归：`t_atomic_version` 62/62、`t_p2_retry_delete` 85/85、`t_autosave_flush` 55/55、`t_server_time_sync` 34/34、`t_guest_gate` 46/46、`t_save_slot_target` 17/17、`t_logout_reset` 90/90、`t_probe_login_choice` 6/0、`t_probe_menu_login` 4/4（退出码 134 为既有 quit 期 crash）；CI 31 通过 / 1 跳过 / 0 失败；云端 `game_saves` 仍 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。
+- 备份：`backups/p2_cors_checksum_tablock_20261223/`（server.js / saves.js / proxy_server.py / serve_web.py / save_manager.gd / mock_backend.py）。
+- 重导 Web 构建：`index.pck` 159,520,156 B @ 2026-12-23 08:15，`inject_pck_version.py 20261223081514`（脚本要在 `godot_project/` 下跑，路径写的是 `web_build/index.html`）。
+- **已知既有（非本次引入）**：SQLite 模式 POST `/api/saves` 若 payload 缺 `scene_id` → 500 `Provided value cannot be bound to SQLite parameter 5`（`SQLiteStorage.upsertSave` 的 INSERT 第 5 参为 undefined）；客户端总带 `scene_id`，实际不触发。

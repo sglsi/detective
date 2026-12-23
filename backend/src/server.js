@@ -23,8 +23,10 @@ const PORT = process.env.PORT || 3000;
 app.use(helmet());
 app.use(cors({
   origin: '*',  // Godot HTTPRequest 跨域
+  // DELETE 必须在内：/api/saves/slot/:slot 删除接口（跨域时预检会问）
   methods: ['GET', 'POST', 'PUT', 'DELETE'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  // X-Guest-ID 必须在内：游客身份就是靠这个头传的，缺了它浏览器预检直接把请求拦在门外
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Guest-ID'],
 }));
 app.use(morgan('dev'));
 app.use(express.json({ limit: '1mb' }));

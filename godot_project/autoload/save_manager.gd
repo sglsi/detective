@@ -17,6 +17,10 @@ signal slot_recovered_from_backup(slot: int)
 signal no_save_found
 ## 存档版本不兼容被拒绝读取（高版本 / 缺迁移步骤）。UI 可监听后给玩家可读提示。
 signal save_version_rejected(slot: int, message: String)
+## 云端 payload 校验和不匹配（视为损坏，已跳过同步，两边都不覆盖）
+signal save_checksum_failed(slot: int, message: String)
+## 本页抢不到跨标签页独占锁（另一个标签页在玩），已切换为只读
+signal save_blocked_by_tab
 
 # ============ 存档结果状态 ============
 # 只用 error 布尔无法区分「真同步成功」与「只存了本机」，是「显示已保存、其实没上云」
@@ -34,6 +38,24 @@ const STATUS_BLOCKED := "blocked"            # 无可保存进度 / 无效槽位
 #   <  当前      → 按版本号逐级走迁移链（_migration_steps）
 #   >  当前      → 明确拒绝（不读、不写本地、不上传）
 const CURRENT_SAVE_VERSION := 1
+
+## 单份存档 payload 的字节上限（与后端 routes/saves.js 的 MAX_SAVE_BYTES 对齐）。
+## 现有真实存档最大约 7KB，512KB 是 70 倍余量；超过直接拒绝，绝不截断（截断=坏档）。
+const MAX_SAVE_BYTES: int = 512 * 1024
+
+# ============ 跨标签页独占锁（Web Locks API） ============
+## 同一个浏览器里开两个标签页同时玩：两边各自写本地（Web 端是 IndexedDB）并各自上传，
+## 后写的覆盖先写的，两条进度互相抹掉。Web 端用 navigator.locks 抢独占锁：
+##   抢到 → 本页是唯一写入者，锁随页面卸载自动释放
+##   抢不到 → 另一个标签页正在玩，本页只读不写（手动/自动/切后台兜底全部跳过）
+const TAB_LOCK_NAME := "detective_save_lock"
+const TAB_BLOCKED_TEXT := "已在另一个标签页打开，本页不会保存进度"
+## 锁状态："pending"（申请中）/ "held" / "unavailable"（被别的标签页占着）/ "unsupported"（无 Web Locks）
+var tab_lock_state: String = "unsupported"
+## 探针注入用（生产恒为 ""）：强制指定锁状态，便于在无浏览器环境验证「拿不到锁 → 禁写」
+var _tab_lock_state_override: String = ""
+var last_tab_block_message: String = ""
+var _tab_lock_timer: Timer
 
 # ============ 数据 ============
 
@@ -217,8 +239,12 @@ func _prepare_payload_for_read(data: Dictionary) -> Dictionary:
 		v += 1
 		out["save_version"] = v
 	out["save_version"] = target
+	if migrated_from < target or not has_ver:
+		# 迁移/补版本号改动了内容 → 旧校验和作废，写盘或上传前由 seal_payload() 重算
+		out.erase("checksum")
 	return {"ok": true, "data": out, "reason": "", "message": "",
-		"migrated_from": migrated_from, "needs_backfill": (not has_ver) or (migrated_from < target)}
+		"migrated_from": migrated_from,
+		"needs_backfill": (not has_ver) or (migrated_from < target) or (not data.has("checksum"))}
 
 ## 拒绝读取时的统一反馈：记录文案 + 打印 + 发信号 + 提示玩家（不碰任何文件/网络）
 func _reject_payload_read(slot: int, prep: Dictionary) -> void:
@@ -227,6 +253,156 @@ func _reject_payload_read(slot: int, prep: Dictionary) -> void:
 	save_version_rejected.emit(slot, last_save_reject_message)
 	if UIManager:
 		UIManager.show_warning(last_save_reject_message)
+
+# ============ 存档完整性（checksum）与大小上限 ============
+
+## 最近一次「校验和不匹配」的可读提示（探针断言 / UI 复用）
+var last_checksum_error: String = ""
+
+## 规范化 JSON：字典按 key 排序、数字统一 %.6f、字符串走 JSON 转义。
+## 为什么必须规范化：云端 payload 是 jsonb，PostgREST 会把 key 重排、把整数读成浮点，
+## 直接对 JSON.stringify 的结果求哈希，本地档与云端 payload 永远算不出同一个值。
+func _canonical_json(v) -> String:
+	if v == null:
+		return "null"
+	if v is bool:
+		return "true" if v else "false"
+	if v is int or v is float:
+		# 统一到 3 位小数：float 在 1.7e9（Unix 秒）量级的分辨率约 2.4e-7，
+		# 再多的位数会在 JSON 往返时因舍入方向不同而翻脸（哈希不稳）。
+		return "%.3f" % float(v)
+	if v is String or v is StringName:
+		return JSON.stringify(str(v))
+	if v is Array:
+		var arr_parts := PackedStringArray()
+		for item in v:
+			arr_parts.append(_canonical_json(item))
+		return "[" + ",".join(arr_parts) + "]"
+	if v is Dictionary:
+		var keys: Array = v.keys()
+		keys.sort_custom(func(a, b): return str(a) < str(b))
+		var obj_parts := PackedStringArray()
+		for k in keys:
+			obj_parts.append(JSON.stringify(str(k)) + ":" + _canonical_json(v[k]))
+		return "{" + ",".join(obj_parts) + "}"
+	return JSON.stringify(str(v))
+
+## 计算 payload 的校验和（不含 checksum 字段本身）：SHA-256 over 规范化 JSON
+func compute_checksum(payload: Dictionary) -> String:
+	var d := payload.duplicate(true)
+	d.erase("checksum")
+	return _canonical_json(d).sha256_text()
+
+## 数字归一到 3 位小数（原地）。Godot JSON.stringify 只保留约 14 位有效数字，
+## 1.7e9 量级的 float 经文本往返后末位会抖 → 写入前先归一到文本能精确复现的精度，
+## 这样校验和在「写前」和「读回后」必然一致。
+func _normalize_numbers(v):
+	if v is float:
+		if is_finite(v) and absf(v) < 1e12:
+			return snappedf(v, 0.001)
+		return v
+	if v is Dictionary:
+		for k in v.keys():
+			v[k] = _normalize_numbers(v[k])
+		return v
+	if v is Array:
+		for i in v.size():
+			v[i] = _normalize_numbers(v[i])
+		return v
+	return v
+
+## 给 payload 打上校验和（写盘 / 上传前的唯一封口）
+func seal_payload(payload: Dictionary) -> Dictionary:
+	_normalize_numbers(payload)
+	payload["checksum"] = compute_checksum(payload)
+	return payload
+
+## 完整性校验：没有 checksum 的老档视为「无校验」放行（向后兼容，不得拒绝）
+func verify_payload_checksum(payload: Dictionary) -> bool:
+	if payload.is_empty():
+		return false
+	var stored := str(payload.get("checksum", ""))
+	if stored.is_empty():
+		return true
+	return compute_checksum(payload) == stored
+
+## 内容可用（能读 + 校验通过）：读档/备份/列表/上传统一的判据
+func _is_readable_payload(d: Dictionary) -> bool:
+	return _is_valid_payload(d) and verify_payload_checksum(d)
+
+## payload 序列化后的字节数（大小上限判据，与后端按 compact JSON 计字节口径一致或更严格）
+func payload_bytes(payload: Dictionary) -> int:
+	return JSON.stringify(payload).to_utf8_buffer().size()
+
+## 云端 payload 校验失败：只告警，本地不写、云端不回传（两边都不覆盖）
+func _cloud_payload_corrupt(slot: int, save: Dictionary) -> bool:
+	if verify_payload_checksum(save):
+		return false
+	var msg := "云端存档校验和不匹配（槽位 %d），已跳过同步，本地与云端均未改动" % (slot + 1)
+	last_checksum_error = msg
+	print("[SaveManager] ", msg)
+	save_checksum_failed.emit(slot, msg)
+	if UIManager:
+		UIManager.show_warning(msg)
+	return true
+
+# ============ 跨标签页独占锁 ============
+
+func _effective_tab_lock_state() -> String:
+	if not _tab_lock_state_override.is_empty():
+		return _tab_lock_state_override
+	return tab_lock_state
+
+## 本页是否因「另一个标签页在玩」而被禁止写盘/上传
+func is_write_blocked_by_tab() -> bool:
+	return _effective_tab_lock_state() == "unavailable"
+
+## Web 端申请独占锁（非 Web 平台直接返回，不报错）；无 navigator.locks 的老浏览器降级为不启用锁
+func _install_web_tab_lock() -> void:
+	if not OS.has_feature("web"):
+		return
+	if not JavaScriptBridge:
+		return
+	JavaScriptBridge.eval("""
+		(function(){
+			window.__cozeSaveLockState = 'pending';
+			if (!navigator.locks || !navigator.locks.request) { window.__cozeSaveLockState = 'unsupported'; return; }
+			navigator.locks.request(%s, {ifAvailable: true}, function(lock){
+				if (!lock) { window.__cozeSaveLockState = 'unavailable'; return; }
+				window.__cozeSaveLockState = 'held';
+				return new Promise(function(){});   // 一直持有；页面卸载时浏览器自动释放
+			}).catch(function(){ window.__cozeSaveLockState = 'unsupported'; });
+		})();
+	""" % JSON.stringify(TAB_LOCK_NAME), true)
+	tab_lock_state = "pending"
+	_tab_lock_timer = Timer.new()
+	_tab_lock_timer.wait_time = 0.3
+	_tab_lock_timer.autostart = true
+	_tab_lock_timer.timeout.connect(_poll_web_tab_lock)
+	add_child(_tab_lock_timer)
+	_poll_web_tab_lock()
+
+func _poll_web_tab_lock() -> void:
+	if not OS.has_feature("web") or not JavaScriptBridge:
+		return
+	var st = JavaScriptBridge.eval("window.__cozeSaveLockState || ''", true)
+	_apply_tab_lock_state(str(st))
+
+## 锁状态收敛：一旦变成 unavailable，本页永久只读（不重试抢锁，避免两个标签页来回抢）
+func _apply_tab_lock_state(state: String) -> void:
+	if state.is_empty() or state == tab_lock_state:
+		return
+	var was_blocked := tab_lock_state == "unavailable"
+	tab_lock_state = state
+	if OS.has_feature("web") and JavaScriptBridge:
+		# 暴露 Godot 侧已确认的锁状态，便于浏览器端排查（playwright 探针也读它）
+		JavaScriptBridge.eval("window.__cozeTabLock = %s;" % JSON.stringify(state), true)
+	if state == "unavailable" and not was_blocked:
+		last_tab_block_message = TAB_BLOCKED_TEXT
+		print("[SaveManager] ", TAB_BLOCKED_TEXT)
+		save_blocked_by_tab.emit()
+		if UIManager:
+			UIManager.show_warning(TAB_BLOCKED_TEXT)
 
 ## 读取任意存档文件的 JSON（文件缺失/无法打开/不可解析一律返回 {}）。
 ## 用 JSON.new().parse() 而不是 JSON.parse_string()：后者解析失败会往控制台喷 ERROR，
@@ -254,14 +430,14 @@ func _is_valid_payload(d: Dictionary) -> bool:
 		return false
 	return not str(d.get("case_id", "")).strip_edges().is_empty()
 
-## 读取某槽位的有效存档内容：主档优先，主档缺失/损坏/空 case_id 时回退 .bak。
+## 读取某槽位的有效存档内容：主档优先，主档缺失/损坏/校验和不符/空 case_id 时回退 .bak。
 ## 返回 {} 表示两个文件都不可用。
 func _read_slot_payload(slot: int) -> Dictionary:
 	var main := _read_slot_json(slot_path(slot))
-	if _is_valid_payload(main):
+	if _is_readable_payload(main):
 		return main
 	var bak := _read_slot_json(slot_backup_path(slot))
-	if _is_valid_payload(bak):
+	if _is_readable_payload(bak):
 		return bak
 	return {}
 
@@ -338,6 +514,9 @@ func clear_slot(slot: int) -> Dictionary:
 	if slot < 0 or slot >= SLOT_COUNT:
 		return {"error": true, "slot": slot, "cloud_deleted": false, "cloud_pending": false,
 			"local_deleted": false, "message": "无效存档槽位: " + str(slot)}
+	if is_write_blocked_by_tab():
+		return {"error": true, "slot": slot, "cloud_deleted": false, "cloud_pending": false,
+			"local_deleted": false, "message": TAB_BLOCKED_TEXT}
 	var cloud_deleted := false
 	var cloud_pending := false
 	if APIManager != null and APIManager.has_identity():
@@ -454,6 +633,8 @@ func _ready() -> void:
 	# 这一步保证玩家重新进入游戏时读档面板仍能看到自己的存档。
 	_sync_from_server_deferred()
 	_setup_auto_save()
+	# 跨标签页独占锁（仅 Web）：抢不到就只读，避免两个标签页互相覆盖进度
+	_install_web_tab_lock()
 
 func _sync_from_server_deferred() -> void:
 	# 等一帧再发：此时 autoload 之间的连接与网络探测都已就绪
@@ -523,6 +704,9 @@ func save_to_slot(slot: int) -> Dictionary:
 	# 不会因为这道门禁被打断。
 	if is_guest_blocked():
 		return _status_result(STATUS_BLOCKED, {}, GUEST_BLOCKED_TEXT)
+	# 另一个标签页持有独占锁：本页只读，不写盘、不上传（所有保存入口都落到这里）
+	if is_write_blocked_by_tab():
+		return _status_result(STATUS_BLOCKED, {}, TAB_BLOCKED_TEXT)
 	if slot < 0 or slot >= SLOT_COUNT:
 		return _status_result(STATUS_BLOCKED, {}, "无效存档槽位: " + str(slot))
 	_build_save_data()
@@ -645,6 +829,8 @@ func auto_save(reason: String = "auto") -> Dictionary:
 		return {"error": false, "skipped": true, "reason": "running"}
 	if is_guest_blocked():
 		return {"error": false, "skipped": true, "reason": "guest"}
+	if is_write_blocked_by_tab():
+		return {"error": false, "skipped": true, "reason": "other_tab"}
 	if SettingsManager and not bool(SettingsManager.get_setting("auto_save_enabled")):
 		return {"error": false, "skipped": true, "reason": "disabled"}
 	if not has_active_progress():
@@ -713,6 +899,8 @@ func _on_web_hidden(_args = null) -> void:
 func web_flush_save(reason: String = "web_flush") -> Dictionary:
 	if is_guest_blocked():
 		return {"error": false, "skipped": true, "reason": "guest"}
+	if is_write_blocked_by_tab():
+		return {"error": false, "skipped": true, "reason": "other_tab"}
 	if SettingsManager and not bool(SettingsManager.get_setting("auto_save_enabled")):
 		return {"error": false, "skipped": true, "reason": "disabled"}
 	if not has_active_progress():
@@ -752,6 +940,8 @@ func _web_keepalive_upload(payload: Dictionary) -> bool:
 func save_before_exit() -> Dictionary:
 	if AuthManager == null or not AuthManager.is_authenticated():
 		return {"error": false, "skipped": true, "reason": "guest"}
+	if is_write_blocked_by_tab():
+		return {"error": false, "skipped": true, "reason": "other_tab"}
 	if not has_active_progress():
 		return {"error": false, "skipped": true, "reason": "no_progress"}
 	return await save_game()
@@ -815,6 +1005,16 @@ func _build_save_data() -> void:
 ## 覆盖前把上一份**合法**旧档转存 .bak.json（保留原语义）：主档写坏/写不进去时
 ## 旧档仍在 .bak 里；写失败时主档保持原样，临时文件清理干净，不会留下半截 JSON。
 func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> Dictionary:
+	if is_write_blocked_by_tab():
+		return {"error": true, "message": TAB_BLOCKED_TEXT}
+	# 写盘前重算校验和：_stamp_server_time / _with_server_stamp 都会改内容，
+	# 校验和必须与落盘内容一致，否则下次读档会把自己的档判成损坏。
+	seal_payload(data)
+	var text := JSON.stringify(data, "\t")
+	var size := text.to_utf8_buffer().size()
+	if size > MAX_SAVE_BYTES:
+		return {"error": true, "message": "存档内容过大（%dKB，上限 %dKB），已拒绝保存" % [
+			int(ceil(size / 1024.0)), MAX_SAVE_BYTES / 1024]}
 	var dir = DirAccess.open("user://")
 	if dir:
 		dir.make_dir_recursive(_user_save_subdir())
@@ -827,7 +1027,6 @@ func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> 
 	# 上次崩溃可能遗留 .tmp：先清掉，避免残留/误用
 	_remove_quiet(tmp)
 
-	var text := JSON.stringify(data, "\t")
 	var file = FileAccess.open(tmp, FileAccess.WRITE)
 	if not file:
 		return {"error": true, "message": "无法写入本地存档临时文件: " + tmp}
@@ -850,10 +1049,11 @@ func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> 
 		_remove_quiet(tmp)
 		return {"error": true, "message": "本地存档写入失败(" + str(werr) + "): " + path}
 
-	# 写入后校验：临时文件必须能正常解析成非空字典，坏的绝不能顶替主档
-	if _read_slot_json(tmp).is_empty():
+	# 写入后校验：临时文件必须能正常解析成非空字典且校验和自洽，坏的绝不能顶替主档
+	var written := _read_slot_json(tmp)
+	if written.is_empty() or not _is_readable_payload(written):
 		_remove_quiet(tmp)
-		return {"error": true, "message": "本地存档校验失败（内容无法解析），已保留原存档"}
+		return {"error": true, "message": "本地存档校验失败（内容无法解析或校验和不符），已保留原存档"}
 
 	# rename 覆盖主档。Godot 的 rename_absolute 在部分平台（Windows）目标已存在时会失败，
 	# 失败则先删目标再重试一次（旧档已在 .bak 里，最坏情况也有备份可回退）
@@ -877,7 +1077,7 @@ func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> 
 ## 主档写入失败时不会被调用之后的任何步骤影响，备份内容保持上一份合法档。
 func _backup_slot_file(slot: int) -> void:
 	var src := slot_path(slot)
-	if not _is_valid_payload(_read_slot_json(src)):
+	if not _is_readable_payload(_read_slot_json(src)):
 		return
 	var dst := slot_backup_path(slot)
 	var err := DirAccess.copy_absolute(src, dst)
@@ -893,6 +1093,8 @@ func has_local_save() -> bool:
 func _save_to_server() -> Dictionary:
 	if not APIManager:
 		return {"error": true, "synced": false, "queued": false, "message": "网络模块不可用"}
+	if is_write_blocked_by_tab():
+		return {"error": true, "synced": false, "queued": false, "message": TAB_BLOCKED_TEXT}
 	if not APIManager.is_online:
 		# 离线：本地缓存已由 save_to_slot 写入，这里仅入队等待网络恢复后补传。
 		# 队列只在内存里（刷新即丢），所以必须如实回报 queued，不能当作已同步。
@@ -1042,6 +1244,9 @@ func _restore_slot_from_server(slot: int) -> bool:
 	if not prep.get("ok", false):
 		_reject_payload_read(slot, prep)
 		return false
+	# 校验和不符 = 云端档已损坏：不写本地（本地那份好的不被覆盖）、也不回传
+	if _cloud_payload_corrupt(slot, save):
+		return false
 	var stamped := _with_server_stamp(prep["data"])
 	_write_slot_file(slot, stamped, false)
 	_restore_from_dict(stamped)
@@ -1061,6 +1266,9 @@ func sync_from_server(force: bool = false) -> Dictionary:
 	# 把 kind=guest 的历史行写回本地缓存，制造「看得见但读不到」的脏状态。
 	if is_guest_blocked():
 		return {"error": false, "synced": 0, "uploaded": 0, "skipped": true, "message": "游客不参与云端同步"}
+	# 另一个标签页在玩：本页只读不写，同步（会写本地缓存 + 上传）整条跳过
+	if is_write_blocked_by_tab():
+		return {"error": false, "synced": 0, "uploaded": 0, "skipped": true, "reason": "other_tab", "message": TAB_BLOCKED_TEXT}
 	# 重入保护：force 路径里的 probe_now() 会把 is_online 翻成 true，从而触发
 	# connectivity_changed → _on_connectivity_changed → 再进本函数。不挡住的话
 	# 两轮同步会并行跑（各自拉一次列表再各自上传），把「谁权威」裁决彻底搅乱。
@@ -1131,6 +1339,9 @@ func _sync_body(force: bool) -> Dictionary:
 		if not prep.get("ok", false):
 			_reject_payload_read(slot, prep)
 			continue
+		# 校验和不符 = 云端档损坏：跳过该槽位（本地不写、也不把本地档传上去覆盖）
+		if _cloud_payload_corrupt(slot, save):
+			continue
 		_write_slot_file(slot, _with_server_stamp(prep["data"]), false)
 		synced += 1
 
@@ -1178,6 +1389,8 @@ func _resolve_sync_conflict(local_meta: Dictionary, remote_updated: String, remo
 ## 把本地槽位内容推上云端（本地权威的方向）。
 ## 离线 → 入队等补传；在线但服务端拒绝 → 只提示不排队（重试无意义且会污染队列）。
 func _upload_local_slot(slot: int) -> bool:
+	if is_write_blocked_by_tab():
+		return false
 	var payload := _read_slot_payload(slot)
 	if not _is_valid_payload(payload):
 		return false
@@ -1188,6 +1401,7 @@ func _upload_local_slot(slot: int) -> bool:
 		return false
 	payload = prep["data"]
 	payload["slot"] = slot
+	seal_payload(payload)   # 迁移/补字段后校验和要重算，否则云端存的是过期 checksum
 	var res = await APIManager.upload_save(payload)
 	if not res.get("error", true):
 		var su := str(res.get("data", {}).get("updated_at", ""))
@@ -1206,31 +1420,46 @@ func _upload_local_slot(slot: int) -> bool:
 	return false
 
 func _load_slot_file(slot: int) -> bool:
-	var json := _read_slot_json(slot_path(slot))
+	var main_raw := _read_slot_json(slot_path(slot))
+	var json: Dictionary = {}
 	var recovered := false
-	if not _is_valid_payload(json):
-		# 主档缺失/损坏/空 case_id：回退备份，并把备份写回主档自愈
-		var bak := _read_slot_json(slot_backup_path(slot))
-		if _is_valid_payload(bak):
-			json = bak
-			recovered = true
-	if not _is_valid_payload(json):
+	var prep: Dictionary = {}
+	# 判定顺序：版本闸门优先于完整性校验 —— 更高版本/缺迁移步骤的档要给出「版本」提示，
+	# 而不是被当成损坏去回退 .bak（低版本逻辑读高版本档会静默丢字段）。
+	if _is_valid_payload(main_raw):
+		var main_prep := _prepare_payload_for_read(main_raw)
+		if not main_prep.get("ok", false):
+			_reject_payload_read(slot, main_prep)
+			return false
+		if verify_payload_checksum(main_raw):
+			json = main_prep["data"]
+			prep = main_prep
+		else:
+			print("[SaveManager] 存档校验和不匹配，按损坏处理 (槽位 ", slot, "): ", slot_path(slot))
+	if json.is_empty():
+		# 主档缺失/损坏/校验和不符/空 case_id：回退备份，并把备份写回主档自愈
+		var bak_raw := _read_slot_json(slot_backup_path(slot))
+		if _is_valid_payload(bak_raw):
+			var bak_prep := _prepare_payload_for_read(bak_raw)
+			if not bak_prep.get("ok", false):
+				_reject_payload_read(slot, bak_prep)
+				return false
+			if verify_payload_checksum(bak_raw):
+				json = bak_prep["data"]
+				prep = bak_prep
+				recovered = true
+			else:
+				print("[SaveManager] 备份存档校验和不匹配，无法恢复 (槽位 ", slot, ")")
+	if json.is_empty():
 		no_save_found.emit()
 		return false
-
-	# 版本闸门：高版本 / 缺迁移步骤 → 明确拒绝（不回退 .bak、不写本地、不上传）
-	var prep := _prepare_payload_for_read(json)
-	if not prep.get("ok", false):
-		_reject_payload_read(slot, prep)
-		return false
-	json = prep["data"]
 
 	if recovered:
 		# 写入时主档不合法 → 不会用坏的它覆盖 .bak，备份仍完好
 		_write_slot_file(slot, json, false)
 		_notify_backup_recovery(slot)
 	elif bool(prep.get("needs_backfill", false)):
-		# 老档（缺 save_version）或迁移后的档：写回本地补上版本字段，进度内容不动
+		# 老档（缺 save_version / 缺 checksum）或迁移后的档：写回本地补上字段，进度内容不动
 		_write_slot_file(slot, json, false)
 
 	_restore_from_dict(json)
@@ -1263,6 +1492,8 @@ func _load_from_server() -> bool:
 	var prep := _prepare_payload_for_read(save)
 	if not prep.get("ok", false):
 		_reject_payload_read(int(save.get("slot", 0)), prep)
+		return false
+	if _cloud_payload_corrupt(int(save.get("slot", 0)), save):
 		return false
 	save = prep["data"]
 

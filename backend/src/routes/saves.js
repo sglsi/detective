@@ -4,6 +4,9 @@ const router = express.Router();
 const { getStorage } = require('../db/storage');
 const { authRequired } = require('../middleware/auth');
 
+// 单份存档 payload 的字节上限（与客户端 SaveManager.MAX_SAVE_BYTES 对齐）
+const MAX_SAVE_BYTES = 512 * 1024;
+
 // GET /api/saves — 获取存档列表
 router.get('/', authRequired, async (req, res) => {
   try {
@@ -74,6 +77,14 @@ router.post('/', authRequired, async (req, res) => {
     const saveData = req.body;
     if (!saveData.case_id) {
       return res.status(400).json({ error: '缺少 case_id' });
+    }
+    // 存档大小硬上限：与客户端 SaveManager.MAX_SAVE_BYTES 保持一致（512KB）。
+    // 超限直接 413，不做截断——截断出来的 JSON 是坏档，比拒绝更糟。
+    const payloadBytes = Buffer.byteLength(JSON.stringify(saveData), 'utf8');
+    if (payloadBytes > MAX_SAVE_BYTES) {
+      return res.status(413).json({
+        error: `存档数据过大（${Math.round(payloadBytes / 1024)}KB，上限 ${MAX_SAVE_BYTES / 1024}KB）`,
+      });
     }
     const storage = getStorage();
     const result = await storage.upsertSave(req.userId, saveData);

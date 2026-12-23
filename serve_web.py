@@ -130,7 +130,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         req = urllib.request.Request(target_url, data=body, method=method)
         # 必须转发 X-Guest-ID：游客身份是云端存档的归属键，
         # 漏掉它后端只认令牌 → 游客存档一律 401（等于 Web 端存档从未上云）。
-        for hdr in ["Content-Type", "Authorization", "Accept", "X-Guest-ID"]:
+        for hdr in ["Content-Type", "Authorization", "Accept", "X-Guest-ID",
+                    "Access-Control-Request-Method", "Access-Control-Request-Headers"]:
             val = self.headers.get(hdr)
             if val:
                 req.add_header(hdr, val)
