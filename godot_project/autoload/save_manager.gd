@@ -43,6 +43,117 @@ const CURRENT_SAVE_VERSION := 1
 ## 现有真实存档最大约 7KB，512KB 是 70 倍余量；超过直接拒绝，绝不截断（截断=坏档）。
 const MAX_SAVE_BYTES: int = 512 * 1024
 
+# ============ 容量预检 ============
+
+## 拿不到剩余空间的平台（Web 无 navigator.storage.estimate / 桌面取不到）：靠 FileAccess 错误码
+## 兜底识别空间不足。命中返回 {capacity:true, message}，否则返回 {}。
+func _write_error_as_capacity(werr: int) -> Dictionary:
+	if werr == ERR_FILE_CANT_WRITE or werr == ERR_OUT_OF_MEMORY:
+		return {"capacity": true, "message": "存储空间不足（写入失败，错误码 %d），已保留原存档，请清理空间后重试" % werr}
+	return {}
+
+## 当前可用剩余字节；-1 = 取不到（此时不做预检拒绝，退化为写入失败错误码识别）
+## _capacity_free_override：-1 走真实探测；-2 强制「取不到」；>=0 直接当作剩余字节（探针注入）
+func available_storage_bytes() -> int:
+	if _capacity_free_override == -2:
+		return -1
+	if _capacity_free_override >= 0:
+		return _capacity_free_override
+	if OS.has_feature("web"):
+		return _web_free_bytes
+	var d = DirAccess.open("user://")
+	if d == null:
+		return -1
+	var left: int = d.get_space_left()
+	return left if left > 0 else -1
+
+func _fmt_bytes(n: int) -> String:
+	if n >= 1024 * 1024:
+		return "%.1fMB" % (n / 1048576.0)
+	if n >= 1024:
+		return "%.1fKB" % (n / 1024.0)
+	return str(n) + "B"
+
+## 写入前容量预检：剩余空间 < 本次写入大小 × STORAGE_FREE_FACTOR → 提前拒绝
+## 返回 {ok, free, need, message}；取不到剩余空间时恒 ok（不误拦）。
+func check_storage_capacity(size: int) -> Dictionary:
+	var free := available_storage_bytes()
+	if free < 0:
+		return {"ok": true, "free": free}
+	var need := size * STORAGE_FREE_FACTOR
+	if free >= need:
+		return {"ok": true, "free": free, "need": need}
+	var msg := "存储空间不足（剩余约 %s，本次存档需要 %s），已取消保存，请清理空间后重试" % [
+		_fmt_bytes(free), _fmt_bytes(need)]
+	last_capacity_error = msg
+	print("[SaveManager] ", msg)
+	save_capacity_insufficient.emit(msg)
+	return {"ok": false, "free": free, "need": need, "message": msg}
+
+## Web 端挂上 navigator.storage.estimate() 探针（quota/usage 异步落地到 window 全局）
+func _install_web_storage_probe() -> void:
+	if not OS.has_feature("web") or not JavaScriptBridge:
+		return
+	JavaScriptBridge.eval("""
+		(function(){
+			window.__cozeStorageEstimate = null;
+			window.__cozeRefreshStorageEstimate = function(){
+				try {
+					if (!navigator.storage || !navigator.storage.estimate) { window.__cozeStorageEstimate = null; return; }
+					navigator.storage.estimate().then(function(e){
+						window.__cozeStorageEstimate = {quota: e.quota || 0, usage: e.usage || 0};
+					}).catch(function(){ window.__cozeStorageEstimate = null; });
+				} catch (err) { window.__cozeStorageEstimate = null; }
+			};
+			window.__cozeRefreshStorageEstimate();
+		})();
+	""", true)
+
+## 启动后把 estimate 读回（promise 异步落地，轮询最多 ~3s）；读不到就保持「未知」
+func _read_web_estimate_after_boot() -> void:
+	if not OS.has_feature("web") or not JavaScriptBridge:
+		return
+	for i in 15:
+		await get_tree().create_timer(0.2).timeout
+		if _read_web_storage_estimate():
+			return
+
+## 读回 window.__cozeStorageEstimate → _web_free_bytes（取不到返回 false，保持「未知」）
+func _read_web_storage_estimate() -> bool:
+	if not OS.has_feature("web") or not JavaScriptBridge:
+		return false
+	var raw = JavaScriptBridge.eval("JSON.stringify(window.__cozeStorageEstimate || null)", true)
+	if raw == null:
+		return false
+	var txt := str(raw)
+	if txt.is_empty() or txt == "null":
+		return false
+	var e = JSON.parse_string(txt)
+	if not e is Dictionary:
+		return false
+	var quota := int(e.get("quota", 0))
+	var usage := int(e.get("usage", 0))
+	if quota <= 0:
+		return false
+	_web_free_bytes = max(0, quota - usage)
+	if not _web_estimate_logged:
+		_web_estimate_logged = true
+		print("[SaveManager] Web 存储估算: 剩余 ", _fmt_bytes(_web_free_bytes), "（已用 ",
+			_fmt_bytes(usage), " / 配额 ", _fmt_bytes(quota), "）")
+	return true
+
+## 刷新容量估算（仅 Web 生效：调一次 estimate 并等 promise 落地；其它平台立即返回）
+func refresh_storage_estimate() -> void:
+	if _capacity_free_override >= 0:
+		return
+	if not OS.has_feature("web") or not JavaScriptBridge:
+		return
+	JavaScriptBridge.eval("window.__cozeRefreshStorageEstimate && window.__cozeRefreshStorageEstimate();", true)
+	for i in 5:
+		await get_tree().create_timer(0.04).timeout
+		if _read_web_storage_estimate():
+			return
+
 # ============ 跨标签页独占锁（Web Locks API） ============
 ## 同一个浏览器里开两个标签页同时玩：两边各自写本地（Web 端是 IndexedDB）并各自上传，
 ## 后写的覆盖先写的，两条进度互相抹掉。Web 端用 navigator.locks 抢独占锁：
@@ -56,6 +167,20 @@ var tab_lock_state: String = "unsupported"
 var _tab_lock_state_override: String = ""
 var last_tab_block_message: String = ""
 var _tab_lock_timer: Timer
+
+# ============ 容量预检（剩余空间） ============
+## 单份存档大小由 MAX_SAVE_BYTES 管；这里管「总空间」：写盘前先看剩余空间够不够，
+## 不够就提前拒绝（可读提示 + 不写盘不上传），而不是等 IndexedDB/磁盘写满才报笼统失败。
+## 剩余空间至少要是本次写入大小的 2 倍（留一倍余量，避免写一半把存储写满、连回滚都做不到）。
+const STORAGE_FREE_FACTOR: int = 2
+## 最近一次容量拒绝的文案（空 = 未发生）
+var last_capacity_error: String = ""
+## 探针注入用（生产恒为 -1）：>=0 时直接当作可用剩余字节数；-2 强制「取不到剩余空间」
+var _capacity_free_override: int = -1
+## Web 端 navigator.storage.estimate() 缓存的剩余字节（-1 = 未知/取不到）
+var _web_free_bytes: int = -1
+var _web_estimate_logged: bool = false
+signal save_capacity_insufficient(message)
 
 # ============ 数据 ============
 
@@ -635,6 +760,9 @@ func _ready() -> void:
 	_setup_auto_save()
 	# 跨标签页独占锁（仅 Web）：抢不到就只读，避免两个标签页互相覆盖进度
 	_install_web_tab_lock()
+	# 容量预检探针（仅 Web）：navigator.storage.estimate() 的 quota/usage
+	_install_web_storage_probe()
+	_read_web_estimate_after_boot()
 
 func _sync_from_server_deferred() -> void:
 	# 等一帧再发：此时 autoload 之间的连接与网络探测都已就绪
@@ -722,9 +850,15 @@ func save_to_slot(slot: int) -> Dictionary:
 	save_data["local_dirty"] = true
 
 	# 1) 始终写入本地槽位（权威副本）
+	# Web 端先刷一次 navigator.storage.estimate()，让容量预检拿到最新的剩余空间
+	await refresh_storage_estimate()
 	var local_res = _write_slot_file(slot, save_data)
 	if local_res.get("error", true):
-		return _status_result(STATUS_LOCAL_FAILED, local_res, str(local_res.get("message", "本地存档写入失败")))
+		var failed := _status_result(STATUS_LOCAL_FAILED, local_res, str(local_res.get("message", "本地存档写入失败")))
+		# 容量不足要原样把原因告诉玩家（「存储空间不足…」），不能被笼统的「保存失败，请重试」盖掉
+		if bool(local_res.get("capacity", false)):
+			failed["text"] = str(local_res.get("message", ""))
+		return failed
 	# 该槽位此前被离线删过档：玩家又往这里存了新进度 → 墓碑作废（否则联网补删会把新档删掉）
 	if is_pending_cloud_delete(slot):
 		_mark_pending_cloud_delete(slot, false)
@@ -915,7 +1049,10 @@ func web_flush_save(reason: String = "web_flush") -> Dictionary:
 	last_save_slot = slot
 	var local_res := _write_slot_file(slot, save_data, false)
 	if local_res.get("error", true):
-		return _status_result(STATUS_LOCAL_FAILED, local_res, str(local_res.get("message", "本地存档写入失败")))
+		var failed := _status_result(STATUS_LOCAL_FAILED, local_res, str(local_res.get("message", "本地存档写入失败")))
+		if bool(local_res.get("capacity", false)):
+			failed["text"] = str(local_res.get("message", ""))
+		return failed
 	_last_auto_save_at = int(Time.get_unix_time_from_system())
 	_last_auto_save_sig = _progress_signature()
 	var uploaded := _web_keepalive_upload(save_data)
@@ -1015,6 +1152,10 @@ func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> 
 	if size > MAX_SAVE_BYTES:
 		return {"error": true, "message": "存档内容过大（%dKB，上限 %dKB），已拒绝保存" % [
 			int(ceil(size / 1024.0)), MAX_SAVE_BYTES / 1024]}
+	# 容量预检（总空间）：剩余空间不够就提前拒绝，不写盘、不碰原档、不上传
+	var cap := check_storage_capacity(size)
+	if not cap.get("ok", true):
+		return {"error": true, "capacity": true, "message": str(cap.get("message", ""))}
 	var dir = DirAccess.open("user://")
 	if dir:
 		dir.make_dir_recursive(_user_save_subdir())
@@ -1047,6 +1188,13 @@ func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> 
 	file.close()
 	if werr != OK:
 		_remove_quiet(tmp)
+		var space := _write_error_as_capacity(werr)
+		if not space.is_empty():
+			var space_msg := str(space.get("message", ""))
+			last_capacity_error = space_msg
+			print("[SaveManager] ", space_msg)
+			save_capacity_insufficient.emit(space_msg)
+			return {"error": true, "capacity": true, "message": space_msg}
 		return {"error": true, "message": "本地存档写入失败(" + str(werr) + "): " + path}
 
 	# 写入后校验：临时文件必须能正常解析成非空字典且校验和自洽，坏的绝不能顶替主档
@@ -1066,6 +1214,8 @@ func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> 
 		_remove_quiet(tmp)
 		return {"error": true, "message": "本地存档替换失败(" + str(err) + "): " + path}
 
+	if OS.has_feature("web") and JavaScriptBridge:
+		JavaScriptBridge.eval("window.__cozeRefreshStorageEstimate && window.__cozeRefreshStorageEstimate();", true)
 	if emit_events:
 		print("[SaveManager] 本地存档已保存 (槽位 ", slot, "): ", path)
 		SystemEventBus.emit_signal("game_saved", "slot_" + str(slot), last_save_timestamp)

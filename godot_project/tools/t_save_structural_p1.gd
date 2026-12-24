@@ -31,6 +31,13 @@ func _run() -> void:
 		print("[P1] FATAL autoload 缺失")
 		quit(1)
 		return
+	# 身份前提：登录态（AuthManager 默认 GUEST，游客门禁会把存档拦成 blocked）
+	var auth = root.get_node_or_null("AuthManager")
+	if auth:
+		auth.current_auth_state = auth.AuthState.LOGGED_IN
+		auth.user_data = {"id": "probe_p1_user", "username": "probe_p1"}
+	api.auth_token = ""
+	api.guest_id = "probe-p1-guest"
 	print("[P1] mode=", mode)
 	match mode:
 		"phase1": await _mode_phase1()

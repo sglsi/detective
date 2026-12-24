@@ -78,6 +78,12 @@ router.post('/', authRequired, async (req, res) => {
     if (!saveData.case_id) {
       return res.status(400).json({ error: '缺少 case_id' });
     }
+    // scene_id 必填：SQLite 模式把它写进独立列，缺失时 node:sqlite 绑定 undefined 会抛
+    // 「Provided value cannot be bound to SQLite parameter」→ 500。在入口统一校验成 400，
+    // 两种存储模式语义一致（Supabase 模式同样拒绝缺 scene_id 的 payload）。
+    if (!saveData.scene_id) {
+      return res.status(400).json({ error: '缺少 scene_id' });
+    }
     // 存档大小硬上限：与客户端 SaveManager.MAX_SAVE_BYTES 保持一致（512KB）。
     // 超限直接 413，不做截断——截断出来的 JSON 是坏档，比拒绝更糟。
     const payloadBytes = Buffer.byteLength(JSON.stringify(saveData), 'utf8');

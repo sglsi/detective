@@ -375,7 +375,7 @@ class SQLiteStorage extends StorageAdapter {
           clue_states=?, game_time=?, metadata=?, slot=?, timestamp=?, payload=?, updated_at=?
         WHERE id=?`)
         .run(
-          saveData.save_version || 1, saveData.case_id || '', saveData.scene_id, saveData.difficulty || 1,
+          saveData.save_version || 1, saveData.case_id || '', saveData.scene_id || '', saveData.difficulty || 1,
           saveData.clue_count || 0, saveData.observation_score || 0,
           saveData.reasoning_score || 0, saveData.insight_score || 0,
           json(saveData.unlocked_locations, []), json(saveData.completed_milestones, []),
@@ -393,7 +393,7 @@ class SQLiteStorage extends StorageAdapter {
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(
           id, userId,
-          saveData.save_version || 1, saveData.case_id || '', saveData.scene_id, saveData.difficulty || 1,
+          saveData.save_version || 1, saveData.case_id || '', saveData.scene_id || '', saveData.difficulty || 1,
           saveData.clue_count || 0, saveData.observation_score || 0,
           saveData.reasoning_score || 0, saveData.insight_score || 0,
           json(saveData.unlocked_locations, []), json(saveData.completed_milestones, []),

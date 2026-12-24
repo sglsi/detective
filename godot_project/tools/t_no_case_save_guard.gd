@@ -31,6 +31,20 @@ func _run() -> void:
 		quit(1)
 		return
 
+	# 探针不碰任何真实后端：base_url 指向不可达地址，保持离线
+	var api = root.get_node_or_null("APIManager")
+	if api:
+		api.base_url = "http://127.0.0.1:1"
+		api.is_online = false
+		api.guest_id = ""
+		api.auth_token = ""
+
+	# 身份前提：登录态（AuthManager 默认 GUEST，游客门禁会把存档拦成 blocked）
+	var auth = root.get_node_or_null("AuthManager")
+	if auth:
+		auth.current_auth_state = auth.AuthState.LOGGED_IN
+		auth.user_data = {"id": "probe_no_case_user", "username": "probe_no_case"}
+
 	# 1) 先造一份合法存档（case_id 非空），作为"真实存档"基线
 	gm.current_case_id = "case_blood_letter"
 	gm.current_scene_id = "scene1"
@@ -66,7 +80,6 @@ func _run() -> void:
 	_check(not sm.has_any_save(), "空 case_id 污染档不计入「继续游戏」可用性")
 
 	# 5) 登录态 + 主菜单：_sync_cloud_save 必须早退，不写档
-	var api = root.get_node_or_null("APIManager")
 	if api:
 		gm.is_guest = false
 		api.auth_token = "probe-fake-token"
@@ -76,8 +89,11 @@ func _run() -> void:
 		gm.is_guest = true
 		api.auth_token = ""
 
-	# 收尾：清掉探针产生的本地档，避免污染开发环境
+	# 收尾：清掉探针产生的本地档与离线队列，避免污染开发环境
 	sm.clear_slot_local(0)
+	if api:
+		api.pending_requests.clear()
+		api._save_pending_queue()
 
 	print("")
 	if failures.is_empty():

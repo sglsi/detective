@@ -132,7 +132,7 @@ func _ready() -> void:
 	bd.pressed.connect(func(): get_tree().change_scene_to_file("res://scenes/test_alive.tscn"))
 	_root.add_child(bd)
 
-	# 注册 / 登录（在线走后端 127.0.0.1:3001；后端不可达时降级为本地账号）
+	# 注册 / 登录（在线走后端：桌面端默认 127.0.0.1:3000，Web 端走同源 /api 代理；后端不可达时降级为本地账号）
 	var br = mkbtn("注 册 / 登 录", Vector2(660, 865), Vector2(600, 45), false, true)
 	BtnIconCenter.apply_center(br, "res://assets/ui/icons/person.png", 28, 8)
 	br.pressed.connect(func(): _show_auth(false))

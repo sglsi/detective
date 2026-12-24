@@ -56,6 +56,16 @@ func _run() -> void:
 	gm.is_guest = false
 	api.guest_id = PROBE_GUEST
 	api.auth_token = ""
+	# 身份前提：登录态。AuthManager 默认 GUEST，游客门禁会把所有存档拦成 blocked
+	var auth = root.get_node_or_null("AuthManager")
+	if auth:
+		auth.current_auth_state = auth.AuthState.LOGGED_IN
+		auth.user_data = {"id": "probe_save_status_user", "username": "probe_save_status"}
+
+	# 探针绝不碰真实后端：先把 base_url 指向不可达地址（否则 save_to_slot 里的
+	# probe_now() 会探到开发后端 3000 并把存档写进真实库）
+	var old_base: String = api.base_url
+	api.base_url = "http://127.0.0.1:1"
 
 	# ---------- 1) 离线入队 ----------
 	api.is_online = false
@@ -73,8 +83,6 @@ func _run() -> void:
 	# ---------- 2) 云端失败（连接被拒，快速失败） ----------
 	api.is_online = true
 	api.auth_token = "probe-fake-token"
-	var old_base: String = api.base_url
-	api.base_url = "http://127.0.0.1:1"
 	ns.sync_fail_toasts = 0
 	ns._last_sync_fail_toast_ms = 0
 	var cloud_failed: Dictionary = await sm.save_to_slot(0)

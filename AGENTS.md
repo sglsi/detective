@@ -1457,3 +1457,35 @@ MOCK_URL=http://127.0.0.1:5399 GATE_BRANCH=cancel CLOUD_TS=1797470000 LOCAL_TS=1
 - 备份：`backups/p2_cors_checksum_tablock_20261223/`（server.js / saves.js / proxy_server.py / serve_web.py / save_manager.gd / mock_backend.py）。
 - 重导 Web 构建：`index.pck` 159,520,156 B @ 2026-12-23 08:15，`inject_pck_version.py 20261223081514`（脚本要在 `godot_project/` 下跑，路径写的是 `web_build/index.html`）。
 - **已知既有（非本次引入）**：SQLite 模式 POST `/api/saves` 若 payload 缺 `scene_id` → 500 `Provided value cannot be bound to SQLite parameter 5`（`SQLiteStorage.upsertSave` 的 INSERT 第 5 参为 undefined）；客户端总带 `scene_id`，实际不触发。
+
+## P2 剩余项：陈旧端口注释 / 写入前容量预检 / 两个已知小 bug（2026-12-24）
+
+**1. 陈旧端口注释**
+- `godot_project/scripts/ui/main_menu.gd:135`：注释从「在线走后端 127.0.0.1:3001」改为「桌面端默认 127.0.0.1:3000，Web 端走同源 /api 代理」。实际端口：`server.js` 默认 3000、`proxy_server.py` 默认 5000（反代 `BACKEND_URL` 默认 3000）、`serve_web.py` 默认 8081（同样反代 3000）。
+- 全仓扫过注释里的端口/地址（`grep -rnE "^\s*(#|//|##)" … | grep -E ":[0-9]{4}|localhost|127\.0\.0\.1"`），只此一处过期；`tools/test_api_auth_recovery.gd` 里的 3001 是它自己的测试常量（代码非注释，未动）。
+
+**2. 写入前容量预检（`save_manager.gd`）**
+- 与 `MAX_SAVE_BYTES`（单份上限）分工：`MAX_SAVE_BYTES` 管单份，容量预检管总空间。`STORAGE_FREE_FACTOR = 2`：剩余空间 < 本次写入大小 × 2 就提前拒绝。
+- `available_storage_bytes()`：`_capacity_free_override`（-1 走真实探测 / -2 强制「取不到」/ ≥0 直接当剩余字节，探针注入）→ Web 用 `_web_free_bytes`（`navigator.storage.estimate()` 缓存）→ 其它平台 `DirAccess.open("user://").get_space_left()`（Godot 4.7 有该 API，桌面可用）；拿不到返回 -1。
+- `check_storage_capacity(size)` → `{ok, free, need, message}`：不足时置 `last_capacity_error`、打印、`save_capacity_insufficient` 信号，文案「存储空间不足（剩余约 X，本次存档需要 Y），已取消保存，请清理空间后重试」。
+- `_write_slot_file`：顺序 = tab 只读闸门 → `seal_payload` → `MAX_SAVE_BYTES` → `check_storage_capacity` → 备份/写盘；容量失败返回 `{error:true, capacity:true, message}`（**不写盘、不碰 `.bak`、不上传**）。
+- `save_to_slot` / `web_flush_save` 的 local_failed 分支：`capacity=true` 时把可读文案塞进 `res["text"]`（否则会被 `status_text` 的「保存失败，请重试」盖掉）；`notify_result` 照常弹告警。
+- Web 取数：`_install_web_storage_probe()`（`_ready`，注入 `window.__cozeRefreshStorageEstimate`，`navigator.storage.estimate().then(...)` 落到 `window.__cozeStorageEstimate`）；`_read_web_storage_estimate()` 读回并缓存剩余（首次读到时打印一行「Web 存储估算: 剩余 …」）；`_read_web_estimate_after_boot()`（启动后轮询最多 ~3s，让浏览器端一开机就有值）；`refresh_storage_estimate()`（`save_to_slot` 写盘前调一次，等 promise 落地，最多 ~0.2s）；每次写成功后 fire-and-forget 再刷一次。`navigator.storage.estimate` 缺失 → 保持「未知」→ 不预检拒绝。
+- 取不到剩余空间的平台走错误码兜底：`_write_error_as_capacity(werr)` → `ERR_FILE_CANT_WRITE` / `ERR_OUT_OF_MEMORY` 判为「存储空间不足（写入失败，错误码 N），已保留原存档…」（`capacity=true`），其它错误码（`ERR_FILE_CANT_OPEN` / `ERR_CANT_CREATE` 等）不误判。
+
+**3a. 三个既有失败探针（补身份前提）**
+- `t_save_status_feedback`（27 断言）、`t_save_structural_p1`（local 15 / phase1 4 / restart 6 / cloud 7）、`t_no_case_save_guard`（9 断言）原先没设登录态，`AuthManager.current_auth_state` 默认 `GUEST` → 存档被游客门禁拦成 `blocked`。现均在开头补 `auth.current_auth_state = AuthState.LOGGED_IN` + `auth.user_data = {id, username}`（**断言数未减**）。
+- `t_save_status_feedback` 另把 `base_url = "http://127.0.0.1:1"` 提前到用例 1 之前 —— 原先它在用例 1 之后才切，`save_to_slot` 里的 `probe_now()` 会探到开发后端 3000 并把存档写进**真实库**（实测发生过一次：`guest:probe-save-status-001` 一行，已按主键删掉，库回到 5 行 / 1 guest / latest 2026-12-15 10:40:06.716）。`t_no_case_save_guard` 也加了不可达 `base_url` 守卫 + 清离线队列。
+- `t_save_structural_p1` 的 local / phase1 模式要求 3100 没有后端（走离线分支），restart / cloud 要求 3100 有隔离后端 → 跑法：先停 3100 跑 local、phase1；起 3100（`SQLITE_PATH=/tmp/… STORAGE_MODE=local`）再跑 restart、cloud。
+
+**3b. SQLite 模式缺 `scene_id` 的 500**
+- `backend/src/routes/saves.js`：POST `/` 在 `case_id` 校验后加 `if (!saveData.scene_id) return 400 {error:'缺少 scene_id'}`（两种存储模式同一入口，语义一致）。
+- `backend/src/db/storage.js`：`SQLiteStorage.upsertSave` 的 INSERT/UPDATE 第 5 参 `saveData.scene_id || ''`（原来传 undefined → node:sqlite 抛 `Provided value cannot be bound to SQLite parameter 5` → 500）。
+- 实测（隔离后端 3100，`X-Guest-ID` 游客）：缺 `scene_id` → `400 {"error":"缺少 scene_id"}`；带 `scene_id` → 200。
+
+**验证**
+- 新探针 `tools/t_p2_capacity.gd`（**41 断言**，哨兵 `P2_CAPACITY_OK`，连 `tools/mock_backend.py 5399`，连跑 2 次 41/0）：A 桌面真实剩余可读 + 正常写；B 注入剩余 1KB → 预检拒绝 + 文案含「存储空间不足」+ 原档逐字节未动 + 零上传 + 不入队，`save_to_slot`/`auto_save`/`web_flush_save`/`_write_slot_file` 全部拦住；C 阈值边界（剩余=2× 放行、差 1 字节拒）、`-2` 取不到时不误拦且照常保存、错误码映射（CANT_WRITE/OUT_OF_MEMORY 命中，CANT_OPEN/CANT_CREATE 不命中）；D 剩余充足但单份 600KB → 仍按「过大」拒绝且不标 capacity、原档未动；E 恢复真实探测后保存成功、校验和自洽、被拒保存零上传。
+- Web 端 playwright（chromium headless 打开 `http://127.0.0.1:5080/index.html`，新构建）：真实 `navigator.storage.estimate` → 控制台 `[SaveManager] Web 存储估算: 剩余 226.6MB（已用 1.4KB / 配额 226.6MB）`；用 `add_init_script` 把 estimate 伪造成 `{quota:5000, usage:4000}` → `剩余 1000B（已用 3.9KB / 配额 4.9KB）`，证明 Godot 确实从该 API 取数（`PLAYWRIGHT_STORAGE_OK`）。
+- 回归：`t_p2_checksum_tablock` 76/76、`t_p2_retry_delete` 85/85、`t_atomic_version` 62/62、`t_autosave_flush` 55/55、`t_server_time_sync` 34/34、`t_guest_gate` 46/46、`t_save_slot_target` 17/17、`t_logout_reset` 90/90、`t_probe_login_choice` 6/0、`t_probe_menu_login` 4/4；CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。
+- 备份 `backups/p2_comment_capacity_20261223/`（已 gitignore）；Web 构建重导（`index.pck` 159,565,552 B @ 2026-12-24 08:18，stamp `20261224081947`）。
+- **坑**：导出模板软链目录 `~/.local/share/godot/export_templates/4.7.1.stable/` 会消失（沙箱/CI 之后），重导前先 `mkdir -p` + 重建 4 个 `web*.zip` 软链，否则报 `No export template found`。
