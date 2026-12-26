@@ -37,8 +37,15 @@ func _run() -> void:
 	var proxy_base: String = OS.get_environment("DEPLOY_PROXY_BASE")
 	if proxy_base == "":
 		proxy_base = PROXY_BASE_DEFAULT
+	# 防呆：本探针只允许打隔离后端（默认 5061 代理），拒绝直接指向真实后端/预览端口
+	if proxy_base.ends_with(":3000") or proxy_base.ends_with(":5000") or proxy_base.contains("coze.site"):
+		print("[DEPLOY] FATAL 防呆：拒绝指向真实后端 ", proxy_base, "（请用隔离后端 3100 + 代理 5061）")
+		quit(1)
+		return
 	api.base_url = proxy_base
 	api.is_online = false
+	api.auth_token = ""
+	api.guest_id = ""
 	sm.clear_slot_local(0)
 	api.pending_requests.clear()
 	api._save_pending_queue()
@@ -62,6 +69,13 @@ func _run() -> void:
 	sm.clear_slot_local(0)
 	api.pending_requests.clear()
 	api._save_pending_queue()
+	# 收尾：删掉探针写入的云端存档 + 清身份，不留残留
+	if api.has_identity():
+		await api.delete_save_slot(0)
+	api.auth_token = ""
+	api.guest_id = ""
+	api.is_online = false
+	api.base_url = "http://127.0.0.1:1"
 	print("[DEPLOY] PASS=%d FAIL=%d" % [passed, fail])
 	print("[DEPLOY] DEPLOY_WEB_BUILD_%s" % ("OK" if fail == 0 else "FAILED"))
 	quit(0 if fail == 0 else 1)

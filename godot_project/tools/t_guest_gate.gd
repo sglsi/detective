@@ -98,6 +98,15 @@ func _run() -> void:
 		quit(1)
 		return
 
+	# 防呆：本探针不测网络，强制指向不可达地址并清空身份，避免误连开发/真实后端写库
+	var api = root.get_node_or_null("APIManager")
+	if api != null:
+		api.base_url = "http://127.0.0.1:1"
+		api.is_online = false
+		api.auth_token = ""
+		api.guest_id = ""
+		api.pending_requests.clear()
+
 	# ---------- 0) 基线 ----------
 	_check(auth.is_guest(), "基线：会话处于游客状态")
 	_check(sm.is_guest_blocked(), "门禁判据与 AuthManager 同源（is_guest）")

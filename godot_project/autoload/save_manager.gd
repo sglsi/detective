@@ -660,6 +660,10 @@ func clear_slot(slot: int) -> Dictionary:
 		else:
 			_mark_pending_cloud_delete(slot, true)
 			cloud_pending = true
+	# 删档必须同时清掉该槽位的待补传上传项：否则重试定时器/联网补传会把已删的档重新传回云端，
+	# 下次 sync 再从云端拉回本地，删掉的存档「复活」。
+	if APIManager != null:
+		APIManager.drop_pending_upload(slot)
 	var removed := clear_slot_local(slot)
 	var msg := "存档已删除"
 	if cloud_pending:
@@ -723,6 +727,13 @@ func _mark_pending_cloud_delete(slot: int, pending: bool) -> void:
 
 func is_pending_cloud_delete(slot: int) -> bool:
 	return _pending_cloud_deletes.has(slot)
+
+## 待补传队列里的 upload_save 是否已失效：该槽位有墓碑（已删）或本地已无档。
+## 命中即应丢弃队列项 —— 否则补传会把已删的存档传回云端，下次 sync 再拉回本地复活槽位。
+func is_slot_upload_invalid(slot: int) -> bool:
+	if is_pending_cloud_delete(slot):
+		return true
+	return _read_slot_payload(slot).is_empty()
 
 ## 把墓碑里记下的槽位在云端真删掉。删成功/云端本就没有(404)才解除墓碑；
 ## 删除失败则保留墓碑并跳过该槽位的拉取，避免云端旧档复活已删的槽位。
@@ -1286,6 +1297,7 @@ func _save_to_server() -> Dictionary:
 func _on_upload_retry_succeeded(slot: int, updated_at: String, payload_timestamp: float) -> void:
 	var local := _read_slot_json(slot_path(slot))
 	if local.is_empty():
+		await _undo_resurrected_upload(slot)
 		return
 	if absf(float(local.get("timestamp", 0.0)) - payload_timestamp) > 0.001:
 		print("[SaveManager] 补传成功但本地槽位已是更新内容，不回填服务端时间 (槽位 ", slot, ")")
@@ -1306,6 +1318,21 @@ func _on_upload_retry_succeeded(slot: int, updated_at: String, payload_timestamp
 			fixed["server_updated_at"] = updated_at
 		last_save_result = fixed
 	print("[SaveManager] 补传成功，槽位状态回到 synced (槽位 ", slot, ")")
+
+## 补传成功但本地槽位已不存在（玩家在上传 in-flight 期间删了档）：云端这次写入会把已删槽位复活，
+## 立刻补删云端行；补删失败或没有身份则记墓碑，交给下次 sync 的补删流程兜底。
+func _undo_resurrected_upload(slot: int) -> void:
+	if APIManager == null or not APIManager.has_identity():
+		_mark_pending_cloud_delete(slot, true)
+		return
+	var res = await APIManager.delete_save_slot(slot)
+	if not res.get("error", true) or int(res.get("code", 0)) == 404:
+		_mark_pending_cloud_delete(slot, false)
+		print("[SaveManager] 补传成功但本地档已删，已补删云端槽位 ", slot)
+	else:
+		_mark_pending_cloud_delete(slot, true)
+		print("[SaveManager] 补传成功但本地档已删，云端补删失败已记墓碑 (槽位 ", slot, "): ",
+			str(res.get("message", "")))
 
 ## 重试耗尽：如实告知，不假装成功（状态仍是 cloud_failed，队列保留待联网恢复补传）
 func _on_upload_retry_exhausted(attempts: int, slot: int) -> void:

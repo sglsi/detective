@@ -16,7 +16,9 @@ extends Control
 ## 本测试**对真实后端**（127.0.0.1:3001）发请求，属端到端验证。
 ## 运行：godot --headless --path godot_project res://scenes/test_api_auth_recovery.tscn
 
-const API_BASE := "http://127.0.0.1:3001"
+# 防呆：原为 127.0.0.1:3001（若有人把后端起在 3001 就会落真实库）→ 固定不可达地址。
+# 需要真实后端验证时显式设环境变量 API_AUTH_TEST_BASE（默认不触网）。
+const API_BASE_DEFAULT := "http://127.0.0.1:1"
 const SESSION_PATH := "user://session.json"
 
 var _pass := 0
@@ -102,8 +104,11 @@ func _run() -> void:
 	await get_tree().process_frame
 	_backup_session()
 	var api = APIManager
-	api.base_url = API_BASE
+	var env_base := OS.get_environment("API_AUTH_TEST_BASE")
+	api.base_url = env_base if env_base != "" else API_BASE_DEFAULT
 	api.url_suffix = ""
+	api.auth_token = ""
+	api.guest_id = ""
 	api.is_online = true
 
 	# ---------- A. 空 case_id 守卫：不发请求 ----------

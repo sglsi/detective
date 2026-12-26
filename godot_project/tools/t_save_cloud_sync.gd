@@ -8,10 +8,20 @@ extends SceneTree
 ##   2) 云端 → 本地同步：本地槽位文件被删（模拟环境重建/换浏览器）后，
 ##      sync_from_server() 应把云端存档拉回本地槽位
 ##   3) 读档兜底：本地槽位缺失时 load_slot() 直接从云端恢复并载入游戏状态
+##
+## 防呆：本探针曾硬编码 127.0.0.1:3000（真实后端）+ 设备派生真实 guest_id 且不删云端行，
+## 一跑就往真实库写存档。现固定指向 tools/mock_backend.py（默认 5399，MOCK_URL 可覆盖），
+## 并显式拒绝 :3000/:5000 真实后端地址；收尾会删掉探针写入的云端行与本地档。
+##
+## 用法：
+##   python3 godot_project/tools/mock_backend.py 5399 &
+##   godot --headless --path godot_project --script res://tools/t_save_cloud_sync.gd
 
-const API_BASE := "http://127.0.0.1:3000"
+const API_BASE_DEFAULT := "http://127.0.0.1:5399"
+const MOCK_TOKEN := "mock-token-a"
 
 var _fails := 0
+var _mock := ""
 
 func _initialize() -> void:
 	call_deferred("_run")
@@ -23,28 +33,72 @@ func _check(label: String, cond: bool, extra: String = "") -> void:
 		_fails += 1
 		print("[FAIL] ", label, (" " + extra) if extra != "" else "")
 
+func _http(method: int, url: String, body: Dictionary = {}) -> Dictionary:
+	var http := HTTPRequest.new()
+	root.add_child(http)
+	http.timeout = 5.0
+	var headers := PackedStringArray(["Content-Type: application/json", "Accept: application/json"])
+	var payload := JSON.stringify(body) if not body.is_empty() else ""
+	var err := http.request(url, headers, method, payload)
+	if err != OK:
+		http.queue_free()
+		return {"error": true, "message": "request err " + str(err)}
+	var r = await http.request_completed
+	http.queue_free()
+	var text: String = (r[3] as PackedByteArray).get_string_from_utf8()
+	var parsed = JSON.parse_string(text)
+	return {"code": int(r[1]), "data": parsed if parsed is Dictionary else {}}
+
 func _run() -> void:
 	await process_frame
 	var api = root.get_node_or_null("/root/APIManager")
 	var save_mgr = root.get_node_or_null("/root/SaveManager")
-	if api == null or save_mgr == null:
-		print("[FAIL] 缺少 APIManager / SaveManager autoload")
+	var auth = root.get_node_or_null("/root/AuthManager")
+	if api == null or save_mgr == null or auth == null:
+		print("[FAIL] 缺少 APIManager / SaveManager / AuthManager autoload")
 		quit(1)
 		return
 
+	# --- 防呆：只允许 mock 地址，绝不指向真实后端 ---
+	_mock = OS.get_environment("MOCK_URL")
+	if _mock.is_empty():
+		_mock = API_BASE_DEFAULT
+	if _mock.ends_with(":3000") or _mock.ends_with(":5000") or _mock.contains("coze.site"):
+		print("[FAIL] 防呆：探针拒绝指向真实后端 ", _mock, "，请改用 mock（5399）或不可达地址")
+		quit(1)
+		return
+
+	# 清身份 + 指向 mock，确保任何请求都不会落到真实库
+	api.base_url = _mock
+	api.auth_token = ""
+	api.guest_id = ""
+	api._stable_guest_id = ""
+	api.is_online = false
+	api.pending_requests.clear()
+	api._save_pending_queue()
+	auth.current_auth_state = auth.AuthState.LOGGED_IN
+	auth.user_data = {"id": "mock_user_a", "username": "mockA", "email": "mock@example.com"}
+	auth.session_token = MOCK_TOKEN
+	api.auth_token = MOCK_TOKEN
+	# 复位 mock 状态（清掉之前探针留下的云端行/请求日志）
+	await _http(HTTPClient.METHOD_POST, _mock + "/mock/reset", {})
+	for i in 3:
+		save_mgr.clear_slot_local(i)
+		if save_mgr.is_pending_cloud_delete(i):
+			save_mgr._mark_pending_cloud_delete(i, false)
+
 	# --- 连通性：headless 桌面端走绝对地址 ---
-	api.base_url = API_BASE
 	api._check_connectivity()
 	for i in 30:
 		if api.is_online:
 			break
 		await create_timer(0.2).timeout
-	_check("后端在线", api.is_online, API_BASE)
+	_check("mock 后端在线", api.is_online, _mock)
 	if not api.is_online:
 		quit(1)
 		return
 
-	# --- 1) 稳定游客身份 ---
+	# --- 1) 稳定游客身份（纯本地派生，不发请求） ---
 	var gid1: String = api.ensure_guest_identity()
 	_check("游客身份已就绪", gid1 != "", gid1.substr(0, 16))
 	var identity_path := "user://guest_identity.json"
@@ -54,6 +108,8 @@ func _run() -> void:
 	api._stable_guest_id = ""
 	var gid2: String = api.ensure_guest_identity()
 	_check("身份文件丢失后 id 仍稳定（设备派生兜底）", gid1 == gid2, "%s vs %s" % [gid1.substr(0, 16), gid2.substr(0, 16)])
+	# 上一步把 guest_id 设成设备派生 id：清回，避免请求带出真实设备身份
+	api.guest_id = ""
 
 	# --- 2) 上传一份带槽位号的存档 ---
 	var payload := {
@@ -96,7 +152,25 @@ func _run() -> void:
 	_check("读档后游戏状态已恢复", str(root.get_node_or_null("/root/GameManager").current_scene_id) == "scene3",
 		str(root.get_node_or_null("/root/GameManager").current_scene_id))
 
-	# --- 5) 清理：删掉探针写入的云端存档 ---
+	# --- 5) 清理：删掉探针写入的云端存档 + 本地档 + 身份 ---
+	var del = await api.delete_save_slot(0)
+	_check("云端探针存档已删除", not del.get("error", true), str(del.get("message", "")))
+	save_mgr.clear_slot_local(0)
+	if save_mgr.is_pending_cloud_delete(0):
+		save_mgr._mark_pending_cloud_delete(0, false)
 	api.auth_token = ""
+	api.guest_id = ""
+	api._stable_guest_id = ""
+	api.pending_requests.clear()
+	api._save_pending_queue()
+	api.is_online = false
+	api.base_url = "http://127.0.0.1:1"
+	auth.current_auth_state = auth.AuthState.GUEST
+	auth.user_data = {}
+	auth.session_token = ""
+	var st: Dictionary = await _http(HTTPClient.METHOD_GET, _mock + "/mock/state")
+	var cloud_after: Dictionary = st.get("data", {}).get("cloud", {})
+	_check("mock 云端已无残留槽位", cloud_after.is_empty(), str(cloud_after.keys()))
+
 	print("[PROBE] 结束, fails=", _fails)
 	quit(1 if _fails > 0 else 0)

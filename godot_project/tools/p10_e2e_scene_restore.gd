@@ -20,6 +20,10 @@ func _initialize() -> void:
 		print("P10_FAIL autoloads missing")
 		quit(); return
 	APIManager.is_online = false
+	# 防呆：老探针不测网络，强制不可达 + 清空身份，避免误连开发/真实后端
+	APIManager.base_url = "http://127.0.0.1:1"
+	APIManager.auth_token = ""
+	APIManager.guest_id = ""
 
 	var packed = load("res://scenes/scene1.tscn")
 	if not packed:

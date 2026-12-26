@@ -885,11 +885,27 @@ func _find_pending_upload(slot: int) -> Dictionary:
 			return req
 	return {}
 
+## 该槽位的 upload_save 是否已失效（已删档 / 本地无档）：命中必须丢弃队列项，
+## 否则补传会把玩家删掉的存档传回云端，槽位复活。
+func _slot_upload_invalid(slot: int) -> bool:
+	if SaveManager != null and SaveManager.has_method("is_slot_upload_invalid"):
+		return SaveManager.is_slot_upload_invalid(slot)
+	return false
+
+## 清掉队列里所有已失效的 upload_save 项（返回丢弃条数）。
+func _drop_invalid_pending_uploads() -> int:
+	var dropped := 0
+	for slot in _pending_upload_slots():
+		if _slot_upload_invalid(slot):
+			dropped += drop_pending_upload(slot)
+	return dropped
+
 ## 启动一轮有限重试（幂等：已在跑就不重开）。最多 max_retries 次，退避递增；
 ## 成功即出队并广播 upload_retry_succeeded；耗尽保留队列项并广播 upload_retry_exhausted。
 func start_upload_retry() -> void:
 	if _upload_retry_running:
 		return
+	_drop_invalid_pending_uploads()
 	if _pending_upload_slots().is_empty():
 		return
 	_upload_retry_running = true
@@ -910,6 +926,9 @@ func _run_upload_retry() -> void:
 			break
 		if not is_online:
 			print("[APIManager] 上传重试中止：当前离线，待补传队列保留（联网恢复后由 flush_pending 补传）")
+			break
+		_drop_invalid_pending_uploads()
+		if _pending_upload_slots().is_empty():
 			break
 		attempts += 1
 		retry_attempts_done = attempts
@@ -967,13 +986,19 @@ func flush_pending() -> void:
 				)
 				success = not r.get("error", true)
 			"upload_save":
-				var rs = await upload_save(req["data"])
-				success = not rs.get("error", true)
-				if success:
-					# 补传成功要让 SaveManager 把槽位状态从 cloud_failed 回写为 synced 并记下服务端时间
-					var rs_data = rs.get("data", {})
-					upload_retry_succeeded.emit(int(req["data"].get("slot", 0)),
-						str(rs_data.get("updated_at", "")), float(req["data"].get("timestamp", 0.0)))
+				var up_slot := int(req["data"].get("slot", 0))
+				if _slot_upload_invalid(up_slot):
+					# 槽位已被玩家删除（墓碑在身 / 本地无档）→ 丢弃而不是补传，避免删掉的存档复活
+					print("[APIManager] 离线队列：槽位 ", up_slot, " 已删除，丢弃待补传上传项")
+					drop_dirty = true
+				else:
+					var rs = await upload_save(req["data"])
+					success = not rs.get("error", true)
+					if success:
+						# 补传成功要让 SaveManager 把槽位状态从 cloud_failed 回写为 synced 并记下服务端时间
+						var rs_data = rs.get("data", {})
+						upload_retry_succeeded.emit(int(req["data"].get("slot", 0)),
+							str(rs_data.get("updated_at", "")), float(req["data"].get("timestamp", 0.0)))
 			"update_progress":
 				var cid: String = str(req["data"].get("case_id", ""))
 				if cid.strip_edges().is_empty():

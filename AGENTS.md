@@ -1489,3 +1489,18 @@ MOCK_URL=http://127.0.0.1:5399 GATE_BRANCH=cancel CLOUD_TS=1797470000 LOCAL_TS=1
 - 回归：`t_p2_checksum_tablock` 76/76、`t_p2_retry_delete` 85/85、`t_atomic_version` 62/62、`t_autosave_flush` 55/55、`t_server_time_sync` 34/34、`t_guest_gate` 46/46、`t_save_slot_target` 17/17、`t_logout_reset` 90/90、`t_probe_login_choice` 6/0、`t_probe_menu_login` 4/4；CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。
 - 备份 `backups/p2_comment_capacity_20261223/`（已 gitignore）；Web 构建重导（`index.pck` 159,565,552 B @ 2026-12-24 08:18，stamp `20261224081947`）。
 - **坑**：导出模板软链目录 `~/.local/share/godot/export_templates/4.7.1.stable/` 会消失（沙箱/CI 之后），重导前先 `mkdir -p` + 重建 4 个 `web*.zip` 软链，否则报 `No export template found`。
+
+## P1 两项：删档不清队列致槽位复活 / t_save_cloud_sync 写真实库（2026-12-25）
+
+**1. 删档不清待补传队列 → 已删存档「复活」**
+- 复活链：在线存档上传 500 入队 → 玩家删档（`clear_slot` 只删本地/云端、队列原样保留）→ 重试定时器到点把已删档重新上传 → 下次 sync 从云端拉回本地。离线删档同理（补删成功后墓碑被清，队列项无保护）。
+- `save_manager.gd`：`clear_slot` 在 `clear_slot_local` 前 `APIManager.drop_pending_upload(slot)`（**在在线删除失败早退之后**，失败分支不误 drop 队列）；新增 `is_slot_upload_invalid(slot)`（墓碑在身 或 本地无档）；`_on_upload_retry_succeeded` 本地空时改 `await _undo_resurrected_upload(slot)`（覆盖上传 in-flight 竞态：补发 `delete_save_slot`，成功/404 清墓碑，失败记墓碑由 sync 兜底）。
+- `api_manager.gd`：新增 `_slot_upload_invalid(slot)` / `_drop_invalid_pending_uploads()`；`start_upload_retry` 与 `_run_upload_retry`（每次尝试前）先丢弃失效上传项；`flush_pending` 的 `upload_save` 分支命中 `_slot_upload_invalid` 直接丢弃（双保险，离线残留队列项也传不上去）。
+- 新探针 `tools/t_p1_delete_resurrection.gd`（**52 断言**，哨兵 `P1_DELETE_RESURRECTION_OK`，连 `tools/mock_backend.py 5399`）：S1 在线 500 入队→删档→重试退出（0 上传 / 仅 1 次 POST / 云端无行 / 本地无档 / 无墓碑 / sync 不复活）；S2 预置云端行 + 本地已删 → 直接 `_on_upload_retry_succeeded` → 补发 DELETE、云端行消失；S3 补删失败记墓碑由 sync 补删；S4 离线入队 + 离线删档 + 手工塞回残留队列项 → flush 丢弃、0 上传；N1 正常删档、N2 正常重试成功、N3 删档后同槽新存档能正常上传（墓碑作废）、N4 在线删除失败不清队列（重试仍能补传成功）。
+
+**2. `t_save_cloud_sync.gd` 写真实库**
+- 原硬编码 `127.0.0.1:3000` + 设备派生真实 guest_id + 不删云端行。现默认指 `tools/mock_backend.py 5399`（`MOCK_URL` 可覆盖），**防呆拒绝 `:3000`/`:5000`/`coze.site`**；开头清 `auth_token`/`guest_id`/`_stable_guest_id`/`is_online`/离线队列并 `/mock/reset`；设 `AuthManager.LOGGED_IN` + `user_data(mock_user_a)` + `mock-token-a`（过游客门禁、namespace=mock_user_a）；收尾 `delete_save_slot(0)` + 清本地档/身份 + `base_url=127.0.0.1:1`，并断言 mock 云端无残留。实测 14/0。
+- 同批探针最小防呆（不改断言逻辑）：`t_guest_gate.gd`（开头 `base_url=127.0.0.1:1` + 清身份 + 清队列）、`p10_e2e_scene_restore.gd`（同）、`test_api_auth_recovery.gd`（默认不可达 `127.0.0.1:1`，需真实后端时显式 `API_AUTH_TEST_BASE`；本文件是 `scenes/test_api_auth_recovery.tscn` 场景测试，`--script` 直跑会编译报 `AuthManager` 未定义，属既有）、`t_deploy_web_build.gd`（拒 `:3000`/`:5000` + 开头清身份 + 收尾 `delete_save_slot(0)`）。
+- **已知既有（非本次引入，未修）**：`p10_e2e_scene_restore` 与 `t_deploy_web_build` 在游客门禁上线后本来就 FAIL（探针只设 `GameManager.is_guest=false`，`AuthManager` 默认仍 GUEST → `save_to_slot` 返回 blocked）；`test_api_auth_recovery` 是端到端探针，默认不可达时必然 FAIL（需 `API_AUTH_TEST_BASE` 指隔离后端）。
+
+**验证**：`t_p1_delete_resurrection` 52/0、`t_save_cloud_sync` 14/0、回归 `t_p2_retry_delete` 85、`t_p2_checksum_tablock` 76、`t_p2_capacity` 41、`t_atomic_version` 62、`t_autosave_flush` 55、`t_server_time_sync` 34、`t_guest_gate` 46、`t_save_slot_target` 17、`t_logout_reset` 90、`t_probe_menu_login` 4/4（mock 5411）；CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 全程 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。备份 `backups/p1_resurrect_20261225/`（7 文件，已 gitignore）。
