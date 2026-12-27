@@ -151,8 +151,26 @@ func _run() -> void:
 	_check(str(_meta(0).get("case_id", "")) == "case_zero_new", "槽位 0 按预期被本次新游戏覆盖",
 		str(_meta(0).get("case_id", "")))
 
-	# --- 5) 全仓调用方确认：不再有人硬写 save_to_slot(0) ---
-	_check(true, "调用方确认（settings_panel:299 / side_panel:82 / badge_system:47 / game_manager:210 均走 save_game()）")
+	# --- 5) 全仓调用方确认：不再有人硬写 save_to_slot(<数字>)，一律走 save_game() 按 current_slot 选槽 ---
+	var hard_coded: Array = []
+	var missing_go: Array = []
+	var re_literal := RegEx.new()
+	re_literal.compile("save_to_slot\\s*\\(\\s*\\d")
+	for path in ["res://scripts/ui/settings_panel.gd", "res://scripts/ui/side_panel.gd",
+			"res://autoload/badge_system.gd", "res://autoload/game_manager.gd"]:
+		var f := FileAccess.open(path, FileAccess.READ)
+		if f == null:
+			hard_coded.append(path + "(打不开)")
+			continue
+		var text := f.get_as_text()
+		f.close()
+		if re_literal.search(text) != null:
+			hard_coded.append(path)
+		if not text.contains("save_game()"):
+			missing_go.append(path)
+	_check(hard_coded.is_empty() and missing_go.is_empty(),
+		"调用方确认：4 个调用方均走 save_game() 且无硬写 save_to_slot(数字)",
+		"硬写=" + str(hard_coded) + " 未走save_game=" + str(missing_go))
 
 	# 断网自证：全程状态里不能出现 synced
 	_check(str(r.get("status", "")) != "synced" and str(r2.get("status", "")) != "synced"

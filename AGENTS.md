@@ -1504,3 +1504,20 @@ MOCK_URL=http://127.0.0.1:5399 GATE_BRANCH=cancel CLOUD_TS=1797470000 LOCAL_TS=1
 - **已知既有（非本次引入，未修）**：`p10_e2e_scene_restore` 与 `t_deploy_web_build` 在游客门禁上线后本来就 FAIL（探针只设 `GameManager.is_guest=false`，`AuthManager` 默认仍 GUEST → `save_to_slot` 返回 blocked）；`test_api_auth_recovery` 是端到端探针，默认不可达时必然 FAIL（需 `API_AUTH_TEST_BASE` 指隔离后端）。
 
 **验证**：`t_p1_delete_resurrection` 52/0、`t_save_cloud_sync` 14/0、回归 `t_p2_retry_delete` 85、`t_p2_checksum_tablock` 76、`t_p2_capacity` 41、`t_atomic_version` 62、`t_autosave_flush` 55、`t_server_time_sync` 34、`t_guest_gate` 46、`t_save_slot_target` 17、`t_logout_reset` 90、`t_probe_menu_login` 4/4（mock 5411）；CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 全程 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。备份 `backups/p1_resurrect_20261225/`（7 文件，已 gitignore）。
+
+## P2 三项：queued 补传不翻 synced / clear_slot 游客门禁 / 空壳断言（2026-12-25）
+
+**1. queued 补传成功不翻 synced**
+- `save_manager.gd _on_upload_retry_succeeded`（L1301-1336）：翻转条件由「仅 `cloud_failed`」扩为 `cloud_failed | queued`；翻转时同步 `synced=true / queued=false / error=false / local_saved=true / text=status_text(SYNCED) / server_updated_at`，`save_id` 从 `local_queued` 换成 `slot_N`；翻转后发与在线成功一致的 `SystemEventBus.game_saved` + `SaveManager.game_saved` 信号刷新 UI（未翻转不发）。
+- 补传成功回调对两条路径都生效：`_run_upload_retry` 重试成功（cloud_failed）与 `flush_pending` 补传成功（queued，`api_manager.gd` 已 emit `upload_retry_succeeded`）。
+- `_on_upload_retry_exhausted` 不改：补传失败/耗尽时状态保持原语义（queued 仍是 queued、cloud_failed 仍是 cloud_failed），不新增第三种语义。
+- 新探针 `tools/t_p2_queued_guest_clear.gd`（**49 断言**，哨兵 `P2_QUEUED_GUEST_CLEAR_OK`，连 mock 5399）：Q1-Q18 离线 queued → flush 成功 → synced（含 local_dirty=false、server_updated_at、save_id、队列清空、两路 game_saved 各 +1）；E1-E8 queued 补传失败仍 queued、重试耗尽仍 queued 不误翻；F1-F3 cloud_failed → 补传成功 → synced 不回归。
+
+**2. `clear_slot` 游客门禁**
+- `save_manager.gd clear_slot` L640-642：入口 `if is_guest_blocked()` → 返回 `{error:true, slot, cloud_deleted:false, cloud_pending:false, local_deleted:false, message: GUEST_BLOCKED_TEXT}`，不删云端、不删本地、不记墓碑（与 `save_to_slot` 同一判据 `AuthManager.is_guest()`）。已登录在线删档、离线删档记墓碑行为不变；`clear_slot_local` 不设门禁（游客仍可清本地缓存）。
+- 探针 G1-G11：游客在线/离线 `clear_slot` 均被拒（error + GUEST_BLOCKED_TEXT）、本地档仍在、0 次 DELETE、云端 guest 行仍在、无墓碑、`clear_slot_local` 仍可用；L1-L9 登录态在线删档 / 离线记墓碑 / 联网补删不回归。
+
+**3. 空壳断言**
+- `tools/t_save_slot_target.gd` L154-172：删掉 `_check(true, …)`，改成真实静态断言——用 RegEx `save_to_slot\s*\(\s*\d` 扫 4 个调用方（settings_panel / side_panel / badge_system / game_manager），要求「无硬写 save_to_slot(数字)」且「都含 save_game()」。反向验证：临时往 `badge_system.gd` 塞一行 `save_to_slot(0)` → 该断言转 FAIL（16 pass / 1 fail），恢复后 17/0。
+
+**验证**：`t_p2_queued_guest_clear` 49/0、`t_p1_delete_resurrection` 52、`t_p2_retry_delete` 85、`t_p2_checksum_tablock` 76、`t_p2_capacity` 41、`t_atomic_version` 62、`t_autosave_flush` 55、`t_server_time_sync` 34、`t_guest_gate` 46、`t_save_slot_target` 17、`t_logout_reset` 90、`t_save_cloud_sync` 14、`t_probe_menu_login` 4/4（mock 5411）；CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 全程 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。备份 `backups/p2_queued_guest_clear_20261225/`（5 文件，已 gitignore）。

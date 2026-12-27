@@ -633,9 +633,13 @@ func pick_auto_slot() -> int:
 ## 顺序必须是「先删云端，成功后才删本地」：反过来一旦云端删除失败，本地已经清空，
 ## 下次 sync 会把云端那份拉回来，看起来像删不掉。
 ## 返回 {"error", "slot", "cloud_deleted", "cloud_pending", "local_deleted", "message"}。
-## 无身份（游客/未登录）：云端没有归属空间可删，只删本地。
+## 游客（与存档入口同一门禁）：直接拒绝，不删云端、不删本地、不记墓碑（历史 guest 行不删）。
+## 已登录但无身份（无令牌无游客 ID）：云端没有归属空间可删，只删本地。
 ## 有身份但离线：先删本地并记下墓碑，联网后由 sync 补删云端（否则云端会复活该槽位）。
 func clear_slot(slot: int) -> Dictionary:
+	if is_guest_blocked():
+		return {"error": true, "slot": slot, "cloud_deleted": false, "cloud_pending": false,
+			"local_deleted": false, "message": GUEST_BLOCKED_TEXT}
 	if slot < 0 or slot >= SLOT_COUNT:
 		return {"error": true, "slot": slot, "cloud_deleted": false, "cloud_pending": false,
 			"local_deleted": false, "message": "无效存档槽位: " + str(slot)}
@@ -1291,7 +1295,7 @@ func _save_to_server() -> Dictionary:
 		"save_id": last_save_id, "timestamp": last_save_timestamp,
 		"updated_at": str(data.get("updated_at", ""))}
 
-## 重试/补传上传成功：把槽位状态从 cloud_failed 如实回写为 synced 并记下服务端时间。
+## 重试/补传上传成功：把槽位状态从 cloud_failed / queued 如实回写为 synced 并记下服务端时间。
 ## 仅当本地槽位仍是这次上传的那份（timestamp 相同）才回填——本地已被更新进度覆盖时，
 ## 旧上传的服务端时间不能盖到新档上（否则新档被误判为已同步）。
 func _on_upload_retry_succeeded(slot: int, updated_at: String, payload_timestamp: float) -> void:
@@ -1305,19 +1309,31 @@ func _on_upload_retry_succeeded(slot: int, updated_at: String, payload_timestamp
 	if not updated_at.is_empty():
 		_stamp_server_time(slot, updated_at)
 		last_server_updated_at = updated_at
-	if not last_save_result.is_empty() \
-			and str(last_save_result.get("status", "")) == STATUS_CLOUD_FAILED \
-			and int(last_save_result.get("slot", -1)) == slot:
-		var fixed := last_save_result.duplicate()
-		fixed["status"] = STATUS_SYNCED
-		fixed["synced"] = true
-		fixed["queued"] = false
-		fixed["error"] = false
-		fixed["text"] = status_text(STATUS_SYNCED)
-		if not updated_at.is_empty():
-			fixed["server_updated_at"] = updated_at
-		last_save_result = fixed
+	# 补传成功：cloud_failed（重试成功）与 queued（离线存档联网补传）都要如实翻成 synced，
+	# 否则 UI 会一直停在「联网后自动同步」。翻转后发与在线成功一致的 game_saved 信号刷新 UI。
+	var flipped := false
+	if not last_save_result.is_empty() and int(last_save_result.get("slot", -1)) == slot:
+		var prev := str(last_save_result.get("status", ""))
+		if prev == STATUS_CLOUD_FAILED or prev == STATUS_QUEUED:
+			var fixed := last_save_result.duplicate()
+			fixed["status"] = STATUS_SYNCED
+			fixed["synced"] = true
+			fixed["queued"] = false
+			fixed["error"] = false
+			fixed["local_saved"] = true
+			fixed["text"] = status_text(STATUS_SYNCED)
+			if not updated_at.is_empty():
+				fixed["server_updated_at"] = updated_at
+			if str(fixed.get("save_id", "")) == "local_queued":
+				fixed["save_id"] = "slot_" + str(slot)
+			last_save_result = fixed
+			flipped = true
 	print("[SaveManager] 补传成功，槽位状态回到 synced (槽位 ", slot, ")")
+	if flipped:
+		var sid := str(last_save_result.get("save_id", "slot_" + str(slot)))
+		var ts := int(float(local.get("timestamp", 0.0)))
+		SystemEventBus.emit_signal("game_saved", sid, ts)
+		game_saved.emit(sid, ts)
 
 ## 补传成功但本地槽位已不存在（玩家在上传 in-flight 期间删了档）：云端这次写入会把已删槽位复活，
 ## 立刻补删云端行；补删失败或没有身份则记墓碑，交给下次 sync 的补删流程兜底。
