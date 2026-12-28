@@ -103,15 +103,11 @@ func _export_latest_save() -> void:
 		UIManager.show_notification("没有可用的存档")
 		return
 	var slot := int(slots[0].get("slot", 0))
-	var f := FileAccess.open(SaveManager.slot_path(slot), FileAccess.READ)
-	if f == null:
+	# 走带校验和校验 + .bak 回退的只读读取：主档损坏时导出备份内容，不导出坏 JSON
+	var data: Dictionary = SaveManager.read_slot_for_diagnostic(slot)
+	if data.is_empty():
 		UIManager.show_notification("存档文件读取失败")
 		return
-	var parsed: Variant = JSON.parse_string(f.get_as_text())
-	if parsed == null or not (parsed is Dictionary):
-		UIManager.show_notification("存档解析失败")
-		return
-	var data: Dictionary = parsed
 	var out := {
 		"slot": slot,
 		"save_version": data.get("save_version", 0),

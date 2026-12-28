@@ -1397,12 +1397,11 @@ func _on_export_save_pressed() -> void:
 		"slots": [],
 	}
 	for i in range(3):
-		var sf := FileAccess.open(SaveManager.slot_path(i), FileAccess.READ)
-		if sf == null:
+		# 走带校验和校验 + .bak 回退的只读读取（主档损坏时导出备份内容）
+		var save_data: Dictionary = SaveManager.read_slot_for_diagnostic(i)
+		if save_data.is_empty():
 			continue
-		var parsed: Variant = JSON.parse_string(sf.get_as_text())
-		if parsed is Dictionary:
-			out["slots"].append({"slot": i, "timestamp": parsed.get("timestamp", ""), "scene_id": parsed.get("scene_id", ""), "save_data": parsed})
+		out["slots"].append({"slot": i, "timestamp": save_data.get("timestamp", ""), "scene_id": save_data.get("scene_id", ""), "save_data": save_data})
 	var txt := JSON.stringify(out, "\t")
 	if OS.has_feature("web"):
 		var b64 := Marshalls.utf8_to_base64(txt)

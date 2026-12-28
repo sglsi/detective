@@ -675,6 +675,28 @@ func clear_auth() -> void:
 	auth_token = ""
 	_guest_requested = false   # 允许重新补建游客身份
 	# 游客 id 保持不变：它是云端存档的归属键，清掉就等于丢掉自己的存档空间。
+	# 但离线队列里旧账号的写入必须丢弃：登出后 guest_id 仍在（_has_identity() 为真），
+	# 联网时 flush_pending / 上传重试会以游客（或换号后的新账号）身份把旧账号的存档补传
+	# 进新身份空间，或替旧账号执行待补删云端墓碑。本地存档文件不动。
+	_drop_all_pending_uploads()
+	if SaveManager != null and SaveManager.has_method("clear_pending_cloud_deletes"):
+		SaveManager.clear_pending_cloud_deletes()
+
+## 丢弃离线队列里所有「写存档 / 写进度」项（登出换身份时用；其余请求类型不动）。
+func _drop_all_pending_uploads() -> int:
+	var kept: Array[Dictionary] = []
+	var removed := 0
+	for req in pending_requests:
+		var t := str(req.get("type", ""))
+		if t == "upload_save" or t == "update_progress":
+			removed += 1
+			continue
+		kept.append(req)
+	if removed > 0:
+		pending_requests = kept
+		_save_pending_queue()
+		print("[APIManager] 登出：已丢弃离线队列里 ", removed, " 条旧账号的存档/进度写入项")
+	return removed
 
 # ============ 存档 API ============
 

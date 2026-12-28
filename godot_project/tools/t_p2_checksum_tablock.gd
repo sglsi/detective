@@ -219,6 +219,8 @@ func _run() -> void:
 	_check(loaded and JSON.stringify(after, "\t") == before_text, "C8 再次读档不改写已补全的档（稳定）")
 
 	# ================= D. 无 .bak 且被篡改 → 明确失败，不返回坏数据 =================
+	# 清空云端：本段只验证「本地坏档 + 无备份」的判定，不能让云端回退把 D 变成读档成功
+	await _mock_reset()
 	sm.clear_slot_local(0)
 	var broken := legacy.duplicate(true)
 	broken["scene_id"] = "scene_broken"

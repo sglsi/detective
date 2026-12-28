@@ -15,6 +15,7 @@ func _initialize() -> void:
 	var ClueSystem = root.get_node_or_null("/root/ClueSystem")
 	var SaveSystem = root.get_node_or_null("/root/SaveSystem")
 	var APIManager = root.get_node_or_null("/root/APIManager")
+	var AuthManager = root.get_node_or_null("/root/AuthManager")
 
 	if not (GameManager and SaveManager and ClueSystem and SaveSystem and APIManager):
 		print("P10_FAIL autoloads missing")
@@ -24,6 +25,10 @@ func _initialize() -> void:
 	APIManager.base_url = "http://127.0.0.1:1"
 	APIManager.auth_token = ""
 	APIManager.guest_id = ""
+	# 登录态前提：游客门禁上线后 AuthManager 默认 GUEST 会把存档拦成 blocked
+	if AuthManager:
+		AuthManager.current_auth_state = AuthManager.AuthState.LOGGED_IN
+		AuthManager.user_data = {"id": "p10_probe_user", "username": "p10_probe"}
 
 	var packed = load("res://scenes/scene1.tscn")
 	if not packed:
@@ -45,13 +50,23 @@ func _initialize() -> void:
 	var targets = [2, 3, 4, 5]
 	for target in targets:
 		SaveSystem.new_game()
+		# 存档入口校验 case_id 非空（未进案件不写档）→ 探针需给当前案件
+		GameManager.current_case_id = "case1"
 		if FileAccess.file_exists("user://save_game.json"):
 			DirAccess.remove_absolute("user://save_game.json")
 
-		for cid in ["wrist", "arm", "face", "pose"]:
+		# 线索 id 取观察器实际热点（难度过滤后的集合）：硬编码的 "face" 已拆分为
+		# face_dark/face_haggard，干扰项 sleeve/limp 会按难度概率被过滤，硬编码必然对不上。
+		var w_ids: Array = []
+		for hs in sceneA._watson_obs._hotspots:
+			w_ids.append(str(hs.get("id", "")))
+		var m_ids: Array = []
+		for hs in sceneA._messenger_obs._hotspots:
+			m_ids.append(str(hs.get("id", "")))
+		for cid in w_ids:
 			sceneA._on_collect_clue(cid, {"name": cid, "desc": "d", "correct": true}, "watson")
 			sceneA._watson_obs.mark_recorded(cid)
-		for cid in ["tattoo", "beard", "posture", "manner", "sleeve", "limp"]:
+		for cid in m_ids:
 			sceneA._on_collect_clue(cid, {"name": cid, "desc": "d", "correct": true}, "messenger")
 			sceneA._messenger_obs.mark_recorded(cid)
 
@@ -60,8 +75,10 @@ func _initialize() -> void:
 		await sceneA._do_save()
 		await process_frame
 
+		# 自动分配槽位（空槽优先）→ 必须读回刚存的那个槽位，不能固定 load_game() 的槽位 0
+		var saved_slot: int = GameManager.current_slot
 		APIManager.is_online = false
-		var load_ok = await SaveManager.load_game()
+		var load_ok = await SaveManager.load_slot(saved_slot)
 		if not load_ok:
 			print("P10_FAIL phase=", target, " load_game 失败")
 			all_ok = false; break
@@ -80,11 +97,11 @@ func _initialize() -> void:
 		# 死局防御后的预期：恢复到观察阶段(2/4)但线索已集齐时，场景会自动
 		# 推进到对应推理阶段(3/5)——否则 all_recorded 永不触发、场景永久卡死。
 		var expected = target
-		if target == 2 and w_rec >= 4: expected = 3
-		if target == 4 and m_rec >= 6: expected = 5
+		if target == 2 and w_rec >= sceneA._watson_obs.needs_count(): expected = 3
+		if target == 4 and m_rec >= sceneA._messenger_obs.needs_count(): expected = 5
 		var phase_ok = (got == expected) and restored
-		var obs_ok = (target in [2, 3]) and (w_rec == 4) or (target in [4, 5]) and (m_rec == 6)
-		var clue_ok = (cs_w == 4 and cs_m == 6)
+		var obs_ok = (target in [2, 3]) and (w_rec == w_ids.size()) or (target in [4, 5]) and (m_rec == m_ids.size())
+		var clue_ok = (cs_w == w_ids.size() and cs_m == m_ids.size())
 		print("[P10] 目标phase=", target, " → 实际phase=", got, " restored=", restored,
 			" watson_rec=", w_rec, " messenger_rec=", m_rec,
 			" clue(w/m)=", cs_w, "/", cs_m,

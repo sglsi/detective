@@ -21,6 +21,8 @@ signal save_version_rejected(slot: int, message: String)
 signal save_checksum_failed(slot: int, message: String)
 ## 本页抢不到跨标签页独占锁（另一个标签页在玩），已切换为只读
 signal save_blocked_by_tab
+## 离线删档留下的墓碑已在云端补删生效（玩家可见提示 + 探针断言用）
+signal cloud_delete_completed(slot: int)
 
 # ============ 存档结果状态 ============
 # 只用 error 布尔无法区分「真同步成功」与「只存了本机」，是「显示已保存、其实没上云」
@@ -153,6 +155,29 @@ func refresh_storage_estimate() -> void:
 		await get_tree().create_timer(0.04).timeout
 		if _read_web_storage_estimate():
 			return
+
+## 同步版刷新（给不能 await 的同步调用方，如 web_flush_save）：触发 estimate 刷新并同步读回
+## 当前值。返回是否读到估算（promise 还没落地时为 false，缓存值仍是旧的）。
+func _refresh_estimate_sync() -> bool:
+	if _capacity_free_override >= 0:
+		return false
+	if not OS.has_feature("web") or not JavaScriptBridge:
+		return false
+	JavaScriptBridge.eval("window.__cozeRefreshStorageEstimate && window.__cozeRefreshStorageEstimate();", true)
+	return _read_web_storage_estimate()
+
+## 仅凭「缓存估算」判定空间不足时返回 true —— 这种拒绝可能是旧缓存误判（Web 的
+## _web_free_bytes 靠异步 estimate 刷新），同步写路径应改为真试一次写盘。
+func _is_stale_estimate_insufficient(data: Dictionary) -> bool:
+	if _capacity_free_override >= 0:
+		return false
+	if not OS.has_feature("web"):
+		return false
+	var free := available_storage_bytes()
+	if free < 0:
+		return false
+	var size := JSON.stringify(data, "\t").to_utf8_buffer().size()
+	return free < size * STORAGE_FREE_FACTOR
 
 # ============ 跨标签页独占锁（Web Locks API） ============
 ## 同一个浏览器里开两个标签页同时玩：两边各自写本地（Web 端是 IndexedDB）并各自上传，
@@ -463,6 +488,14 @@ func payload_bytes(payload: Dictionary) -> int:
 func _cloud_payload_corrupt(slot: int, save: Dictionary) -> bool:
 	if verify_payload_checksum(save):
 		return false
+	# 后端返回的存档是「payload 展开 + 服务端信封字段」（id / user_id / updated_at，
+	# 见 backend storage.js `_rowToSave` / `_expandSaveRow`）→ 去掉信封字段复核一次，
+	# 否则所有经真实后端的云端档都会被误判成损坏。
+	var stripped := save.duplicate(true)
+	for k in ["id", "user_id", "updated_at", "created_at"]:
+		stripped.erase(k)
+	if verify_payload_checksum(stripped):
+		return false
 	var msg := "云端存档校验和不匹配（槽位 %d），已跳过同步，本地与云端均未改动" % (slot + 1)
 	last_checksum_error = msg
 	print("[SaveManager] ", msg)
@@ -573,6 +606,21 @@ func has_any_save() -> bool:
 			return true
 	return false
 
+## 只读读取某槽位供诊断导出用：走与读档同一套校验和校验 + .bak 回退（主档损坏/校验和不符
+## 时回退备份），但绝不写盘、不恢复游戏状态、不发事件。两处诊断导出（推理墙 / 侧边栏）共用。
+## 返回 {} 表示主档与备份都不可用。
+func read_slot_for_diagnostic(slot: int) -> Dictionary:
+	if slot < 0 or slot >= SLOT_COUNT:
+		return {}
+	var main := _read_slot_json(slot_path(slot))
+	if _is_readable_payload(main):
+		return main
+	var bak := _read_slot_json(slot_backup_path(slot))
+	if _is_readable_payload(bak):
+		print("[SaveManager] 诊断读取：主档不可用，已回退 .bak (槽位 ", slot, ")")
+		return bak
+	return {}
+
 ## 读取单个槽位的摘要信息（不加载完整进度，仅用于列表展示）
 ## 主档不可用时回退备份：玩家在列表里仍能看到可读的那份存档。
 func get_slot_meta(slot: int) -> Dictionary:
@@ -679,7 +727,11 @@ func clear_slot(slot: int) -> Dictionary:
 
 ## 只删本地槽位文件（主档 + .bak + .tmp）。返回删掉的文件数。
 ## 模拟「本地缓存丢失但云端还在」的场景（如环境重建）时用它，不要用 clear_slot。
+## 闸门：只加跨标签页写锁（另一个标签页正在玩时，本页删文件会把它的进度删掉）；
+## 不设游客门禁 —— 注册流程要用它清掉游客期的本地临时档，游客清本机缓存无害。
 func clear_slot_local(slot: int) -> int:
+	if is_write_blocked_by_tab():
+		return 0
 	var removed := 0
 	for path in [slot_path(slot), slot_backup_path(slot), slot_tmp_path(slot)]:
 		if FileAccess.file_exists(path):
@@ -741,6 +793,7 @@ func is_slot_upload_invalid(slot: int) -> bool:
 
 ## 把墓碑里记下的槽位在云端真删掉。删成功/云端本就没有(404)才解除墓碑；
 ## 删除失败则保留墓碑并跳过该槽位的拉取，避免云端旧档复活已删的槽位。
+## 补删生效后发 cloud_delete_completed + 轻提示：玩家离线删的档终于在云端没了。
 func _flush_pending_cloud_deletes() -> void:
 	if _pending_cloud_deletes.is_empty():
 		return
@@ -751,8 +804,19 @@ func _flush_pending_cloud_deletes() -> void:
 		if not res.get("error", true) or int(res.get("code", 0)) == 404:
 			_mark_pending_cloud_delete(slot, false)
 			print("[SaveManager] 已补删云端槽位 ", slot)
+			cloud_delete_completed.emit(slot)
+			if UIManager:
+				UIManager.show_notification("离线删除的存档已在云端删除（槽位 %d）" % (slot + 1))
 		else:
 			print("[SaveManager] 补删云端槽位失败 (槽位 ", slot, "): ", str(res.get("message", "")))
+
+## 清掉全部待补删云端墓碑（登出/换号时调用：墓碑属于旧身份，不能以新身份去执行删除）。
+func clear_pending_cloud_deletes() -> void:
+	if _pending_cloud_deletes.is_empty():
+		return
+	print("[SaveManager] 登出：已清掉 ", _pending_cloud_deletes.size(), " 个待补删云端墓碑")
+	_pending_cloud_deletes.clear()
+	_save_pending_cloud_deletes()
 
 # ============ 生命周期 ============
 
@@ -904,7 +968,16 @@ func save_to_slot(slot: int) -> Dictionary:
 				merged[k] = server_res[k]
 		# 服务端已受理：把服务端权威时间写回本地槽位，本地内容不再算 dirty
 		if not server_res.get("queued", false) and not str(server_res.get("updated_at", "")).is_empty():
-			_stamp_server_time(slot, str(server_res["updated_at"]))
+			var stamp_res := _stamp_server_time(slot, str(server_res["updated_at"]))
+			if stamp_res.get("error", true):
+				# 云端已收下但本地没写上服务端时间（本地仍 dirty）→ 不能宣称完全同步；
+				# 下次 sync 会按服务端时间裁决，由云端权威覆盖自愈。
+				var warn_msg := "已上传云端，但本地同步状态写回失败，下次同步会自动校正"
+				var partial := _status_result(STATUS_QUEUED, merged, warn_msg)
+				partial["text"] = warn_msg
+				partial["stamp_failed"] = true
+				last_save_result = partial
+				return partial
 			merged["server_updated_at"] = server_res["updated_at"]
 		return _status_result(STATUS_QUEUED if server_res.get("queued", false) else STATUS_SYNCED, merged)
 	return _status_result(STATUS_CLOUD_FAILED, local_res, str(server_res.get("message", "云端同步失败")))
@@ -1055,6 +1128,10 @@ func web_flush_save(reason: String = "web_flush") -> Dictionary:
 	if not has_active_progress():
 		return {"error": false, "skipped": true, "reason": "no_progress"}
 	var slot := _active_slot()
+	# 该槽位已删（离线删档墓碑在身）：不许把已删档再写回/传回去复活
+	if is_pending_cloud_delete(slot):
+		print("[SaveManager] 切后台兜底保存跳过：槽位 ", slot, " 已删除待补删云端")
+		return {"error": false, "skipped": true, "reason": "pending_delete"}
 	_build_save_data()
 	if str(save_data.get("case_id", "")).strip_edges().is_empty():
 		return {"error": false, "skipped": true, "reason": "no_case"}
@@ -1062,7 +1139,13 @@ func web_flush_save(reason: String = "web_flush") -> Dictionary:
 	save_data["server_updated_at"] = str(_read_slot_json(slot_path(slot)).get("server_updated_at", ""))
 	save_data["local_dirty"] = true
 	last_save_slot = slot
-	var local_res := _write_slot_file(slot, save_data, false)
+	# 容量判定前刷新一次估算：_web_free_bytes 是上次读到的缓存值（别处刚腾出空间就过期），
+	# 只用缓存值会误拒。本函数是同步的（页面卸载期等不了异步定时器）→ 触发刷新并同步读回；
+	# 读不到新值且旧缓存仍判不足时不凭旧缓存硬拒，让写盘真试一次（真写不进去由
+	# _write_slot_file 的写错误路径按容量失败如实报错）。
+	_refresh_estimate_sync()
+	var skip_capacity := _is_stale_estimate_insufficient(save_data)
+	var local_res := _write_slot_file(slot, save_data, false, false, skip_capacity)
 	if local_res.get("error", true):
 		var failed := _status_result(STATUS_LOCAL_FAILED, local_res, str(local_res.get("message", "本地存档写入失败")))
 		if bool(local_res.get("capacity", false)):
@@ -1110,7 +1193,9 @@ func _build_save_data() -> void:
 	## 从各子系统收集存档数据
 	save_data = {
 		"save_version": CURRENT_SAVE_VERSION,
-		"timestamp": Time.get_unix_time_from_system(),
+		# 整秒：后端把 timestamp 列化为整数秒（storage.js），带小数的 payload 经后端往返后
+		# 会让校验和对不上（云端档被误判损坏）→ 客户端只写整秒，往返无损。
+		"timestamp": int(Time.get_unix_time_from_system()),
 		# 服务端权威时间：写入成功后由 _stamp_server_time() 回填；裁决只认它，不认本机 timestamp
 		"server_updated_at": "",
 		# 本地内容是否尚未被服务端确认（离线保存 / 上传失败时为 true）
@@ -1156,7 +1241,11 @@ func _build_save_data() -> void:
 ## 原子写本地槽位：写临时文件 → flush/close → 校验能解析 → rename 覆盖主档。
 ## 覆盖前把上一份**合法**旧档转存 .bak.json（保留原语义）：主档写坏/写不进去时
 ## 旧档仍在 .bak 里；写失败时主档保持原样，临时文件清理干净，不会留下半截 JSON。
-func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> Dictionary:
+## skip_backup=true：不把当前主档转存 .bak（_stamp_server_time 这种「同进度补写时间戳」
+## 用它，否则 .bak 会被覆盖成同进度，回退上一份存档的能力就没了）。
+## skip_capacity_precheck=true：跳过基于缓存估算的容量预检（Web 兜底保存用，见 web_flush_save）。
+func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true,
+		skip_backup: bool = false, skip_capacity_precheck: bool = false) -> Dictionary:
 	if is_write_blocked_by_tab():
 		return {"error": true, "message": TAB_BLOCKED_TEXT}
 	# 写盘前重算校验和：_stamp_server_time / _with_server_stamp 都会改内容，
@@ -1168,9 +1257,10 @@ func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> 
 		return {"error": true, "message": "存档内容过大（%dKB，上限 %dKB），已拒绝保存" % [
 			int(ceil(size / 1024.0)), MAX_SAVE_BYTES / 1024]}
 	# 容量预检（总空间）：剩余空间不够就提前拒绝，不写盘、不碰原档、不上传
-	var cap := check_storage_capacity(size)
-	if not cap.get("ok", true):
-		return {"error": true, "capacity": true, "message": str(cap.get("message", ""))}
+	if not skip_capacity_precheck:
+		var cap := check_storage_capacity(size)
+		if not cap.get("ok", true):
+			return {"error": true, "capacity": true, "message": str(cap.get("message", ""))}
 	var dir = DirAccess.open("user://")
 	if dir:
 		dir.make_dir_recursive(_user_save_subdir())
@@ -1179,7 +1269,8 @@ func _write_slot_file(slot: int, data: Dictionary, emit_events: bool = true) -> 
 	# 覆盖写之前先把上一份**合法**旧档留成 .bak.json：
 	# 主档一旦写成空档/半截内容（12-11 的丢档就是这样），还有一份可回退。
 	# 只备份合法档 → 主档本来就是损坏/空档时不会把好的备份冲掉。
-	_backup_slot_file(slot)
+	if not skip_backup:
+		_backup_slot_file(slot)
 	# 上次崩溃可能遗留 .tmp：先清掉，避免残留/误用
 	_remove_quiet(tmp)
 
@@ -1307,7 +1398,12 @@ func _on_upload_retry_succeeded(slot: int, updated_at: String, payload_timestamp
 		print("[SaveManager] 补传成功但本地槽位已是更新内容，不回填服务端时间 (槽位 ", slot, ")")
 		return
 	if not updated_at.is_empty():
-		_stamp_server_time(slot, updated_at)
+		var stamp_res := _stamp_server_time(slot, updated_at)
+		if stamp_res.get("error", true):
+			# 本地没写上服务端时间（仍 dirty）→ 不翻 synced：下次 sync 由云端权威覆盖自愈
+			print("[SaveManager] 补传成功但服务端时间未写回本地，状态不翻 synced (槽位 ", slot, "): ",
+				str(stamp_res.get("message", "")))
+			return
 		last_server_updated_at = updated_at
 	# 补传成功：cloud_failed（重试成功）与 queued（离线存档联网补传）都要如实翻成 synced，
 	# 否则 UI 会一直停在「联网后自动同步」。翻转后发与在线成功一致的 game_saved 信号刷新 UI。
@@ -1360,15 +1456,24 @@ func _on_upload_retry_exhausted(attempts: int, slot: int) -> void:
 
 ## 把服务端权威时间写回本地槽位并清掉 dirty 标记（不上传、不发事件）。
 ## 存档里的 timestamp 仍是客户端时间（老档/展示兼容），裁决一律用 server_updated_at。
-func _stamp_server_time(slot: int, server_updated_at: String) -> void:
+## 写盘不备份（skip_backup）：这一步内容没变、只补时间戳，把 .bak 覆盖成同进度会
+## 毁掉「回退上一份存档」的能力。
+## 返回 {error, message}：写盘失败时本地仍 dirty，调用方不得宣称「完全同步」
+## （下次 sync 按服务端时间裁决，云端权威覆盖自愈）。
+func _stamp_server_time(slot: int, server_updated_at: String) -> Dictionary:
 	var json := _read_slot_json(slot_path(slot))
 	if json.is_empty():
-		return
+		return {"error": true, "message": "本地槽位不存在，无法写回服务端时间"}
 	json["server_updated_at"] = server_updated_at
 	json["local_dirty"] = false
 	var keep_id := last_save_id
-	_write_slot_file(slot, json, false)
+	var wr := _write_slot_file(slot, json, false, true)
 	last_save_id = keep_id
+	if wr.get("error", true):
+		var msg := "服务端时间写回本地失败 (槽位 %d): %s" % [slot, str(wr.get("message", ""))]
+		push_warning("[SaveManager] " + msg)
+		return {"error": true, "message": msg}
+	return {"error": false, "message": ""}
 
 ## 云端来的存档落地前打上服务端时间戳（本地不再 dirty）
 func _with_server_stamp(save: Dictionary) -> Dictionary:
@@ -1441,12 +1546,32 @@ func _restore_slot_from_server(slot: int) -> bool:
 	if _cloud_payload_corrupt(slot, save):
 		return false
 	var stamped := _with_server_stamp(prep["data"])
-	_write_slot_file(slot, stamped, false)
+	_note_restore_write(slot, _write_slot_file(slot, stamped, false))
 	_restore_from_dict(stamped)
-	print("[SaveManager] 已从云端恢复存档 (槽位 ", slot, ")")
+	print("[SaveManager] 已从云端恢复存档 (槽位 ", slot, ")",
+		"" if last_restore_persisted else "（未落盘：" + last_restore_warning + "）")
 	SystemEventBus.emit_signal("game_loaded")
 	game_loaded.emit("slot_" + str(slot), save.get("case_id", ""))
 	return true
+
+## 最近一次读档是否成功落盘（false = 已载入内存但未落盘：只读标签页 / 写盘失败）
+var last_restore_persisted: bool = true
+## 最近一次读档未落盘的原因（空 = 已落盘）
+var last_restore_warning: String = ""
+
+## 读档落盘结果统一收口：写盘失败不许静默吞掉（只读标签页「不落盘但可读」语义保留）。
+func _note_restore_write(slot: int, wr: Dictionary) -> void:
+	if not wr.get("error", true):
+		last_restore_persisted = true
+		last_restore_warning = ""
+		return
+	last_restore_persisted = false
+	if is_write_blocked_by_tab():
+		last_restore_warning = "只读标签页：存档已载入内存但未落盘（槽位 %d）" % (slot + 1)
+		print("[SaveManager] ", last_restore_warning)
+		return
+	last_restore_warning = "存档已载入内存但未落盘（槽位 %d）：%s" % [slot + 1, str(wr.get("message", ""))]
+	push_warning("[SaveManager] " + last_restore_warning)
 
 ## 云端 ↔ 本地同步（双向，按**服务端时间**裁决谁权威，不信本机时钟）。
 ## 目的：环境重建后本地缓存为空时读档面板仍能列出并加载云端存档；反过来本地更新
@@ -1496,11 +1621,12 @@ func _sync_body(force: bool) -> Dictionary:
 	_last_sync_time = now
 	var saves = res.get("data", {}).get("saves", [])
 	if not saves is Array:
-		return {"error": false, "synced": 0, "uploaded": 0}
+		return {"error": false, "synced": 0, "uploaded": 0, "failed": 0}
 
 	var remote_slots := {}
 	var synced := 0
 	var uploaded := 0
+	var failed := 0
 	for s in saves:
 		if not s is Dictionary:
 			continue
@@ -1535,7 +1661,12 @@ func _sync_body(force: bool) -> Dictionary:
 		# 校验和不符 = 云端档损坏：跳过该槽位（本地不写、也不把本地档传上去覆盖）
 		if _cloud_payload_corrupt(slot, save):
 			continue
-		_write_slot_file(slot, _with_server_stamp(prep["data"]), false)
+		var wr := _write_slot_file(slot, _with_server_stamp(prep["data"]), false)
+		if wr.get("error", true):
+			# 写盘失败（容量不足/只读/IO）不能算「已同步」：计入 failed，不标该槽位为已同步
+			failed += 1
+			push_warning("[SaveManager] 云端存档写入本地失败 (槽位 %d): %s" % [slot, str(wr.get("message", ""))])
+			continue
 		synced += 1
 
 	# 云端没有、本地有：自动上传本地，不让本地进度在换设备/清缓存后凭空消失
@@ -1551,7 +1682,9 @@ func _sync_body(force: bool) -> Dictionary:
 		print("[SaveManager] 云端存档已同步到本地缓存: ", synced, " 个槽位")
 	if uploaded > 0:
 		print("[SaveManager] 本地存档已上传云端: ", uploaded, " 个槽位")
-	return {"error": false, "synced": synced, "uploaded": uploaded}
+	if failed > 0:
+		print("[SaveManager] 云端存档写入本地失败: ", failed, " 个槽位（未计入已同步）")
+	return {"error": false, "synced": synced, "uploaded": uploaded, "failed": failed}
 
 ## 冲突裁决（逐槽位，只比服务端时间）：返回 "local"（上传本地）/ "remote"（覆盖本地）/ "same"。
 ##   本地 dirty（本地有服务端还没收到的新进度）：
@@ -1595,11 +1728,22 @@ func _upload_local_slot(slot: int) -> bool:
 	payload = prep["data"]
 	payload["slot"] = slot
 	seal_payload(payload)   # 迁移/补字段后校验和要重算，否则云端存的是过期 checksum
+	# 客户端 512KB 预检（与服务端 413 对齐）：超限直接给明确错误，不发请求、不入队
+	var payload_size := JSON.stringify(payload, "\t").to_utf8_buffer().size()
+	if payload_size > MAX_SAVE_BYTES:
+		var too_big := "存档过大（%dKB，超过上限 %dKB），未上传" % [
+			int(ceil(payload_size / 1024.0)), MAX_SAVE_BYTES / 1024]
+		print("[SaveManager] ", too_big, " (槽位 ", slot, ")")
+		save_sync_failed.emit(too_big)
+		return false
 	var res = await APIManager.upload_save(payload)
 	if not res.get("error", true):
 		var su := str(res.get("data", {}).get("updated_at", ""))
 		if not su.is_empty():
-			_stamp_server_time(slot, su)
+			var stamp_res := _stamp_server_time(slot, su)
+			if stamp_res.get("error", true):
+				print("[SaveManager] 本地存档已上传云端，但服务端时间未写回本地 (槽位 ", slot, "): ",
+					str(stamp_res.get("message", "")))
 		APIManager.drop_pending_upload(slot)
 		print("[SaveManager] 本地存档已上传云端 (槽位 ", slot, ")")
 		return true
@@ -1649,11 +1793,14 @@ func _load_slot_file(slot: int) -> bool:
 
 	if recovered:
 		# 写入时主档不合法 → 不会用坏的它覆盖 .bak，备份仍完好
-		_write_slot_file(slot, json, false)
+		_note_restore_write(slot, _write_slot_file(slot, json, false))
 		_notify_backup_recovery(slot)
 	elif bool(prep.get("needs_backfill", false)):
 		# 老档（缺 save_version / 缺 checksum）或迁移后的档：写回本地补上字段，进度内容不动
-		_write_slot_file(slot, json, false)
+		_note_restore_write(slot, _write_slot_file(slot, json, false))
+	else:
+		last_restore_persisted = true
+		last_restore_warning = ""
 
 	_restore_from_dict(json)
 	SystemEventBus.emit_signal("game_loaded")
@@ -1784,6 +1931,10 @@ func get_case_progress(case_id: String) -> Dictionary:
 
 ## 更新案件进度
 func update_case_progress(case_id: String, progress: Dictionary) -> void:
+	# 游客门禁（与 save_to_slot 同一判据）：游客没有可归属的进度空间，直调也不许写 /api/progress
+	if is_guest_blocked():
+		print("[SaveManager] ", GUEST_BLOCKED_TEXT, "（update_case_progress 已跳过）")
+		return
 	var cid := case_id.strip_edges()
 	if cid.is_empty():
 		# 空 caseId 既没有意义、也拼不出有效 URL（会退化成 /api/progress/）→ 直接丢弃

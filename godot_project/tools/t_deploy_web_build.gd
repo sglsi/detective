@@ -45,7 +45,13 @@ func _run() -> void:
 	api.base_url = proxy_base
 	api.is_online = false
 	api.auth_token = ""
-	api.guest_id = ""
+	# 登录态前提：游客门禁上线后 AuthManager 默认 GUEST 会把存档拦成 blocked。
+	# 隔离后端是 local 模式，X-Guest-ID 即可归属空间，故用固定探针 guest id 当身份。
+	var auth = root.get_node_or_null("AuthManager")
+	if auth:
+		auth.current_auth_state = auth.AuthState.LOGGED_IN
+		auth.user_data = {"id": "probe_deploy_user", "username": "probe_deploy"}
+	api.guest_id = "probe-deploy-guest"
 	sm.clear_slot_local(0)
 	api.pending_requests.clear()
 	api._save_pending_queue()
@@ -64,7 +70,7 @@ func _run() -> void:
 	_check(not bool(sm.get_slot_meta(0).get("exists", true)), "本地槽位已清空（模拟新浏览器/刷新）")
 	var loaded: bool = await sm.load_slot(0)
 	_check(loaded, "刷新后从云端读回存档")
-	_check(str(sm.save_data.get("case_id", "")) == CASE_ID, "读回的存档属于本次案件（case_id=%s）" % str(sm.save_data.get("case_id", "")))
+	_check(str(gm.current_case_id) == CASE_ID, "读回的存档属于本次案件（case_id=%s）" % str(gm.current_case_id))
 
 	sm.clear_slot_local(0)
 	api.pending_requests.clear()
