@@ -1544,3 +1544,29 @@ MOCK_URL=http://127.0.0.1:5399 GATE_BRANCH=cancel CLOUD_TS=1797470000 LOCAL_TS=1
 **新增探针 `tools/t_p2_rest_fixes.gd`（65 断言，哨兵 `P2_REST_FIXES_OK`，连 `tools/mock_backend.py 5399`）**：G1 1-9 `.bak` 语义；A3 1-7 时间戳写回失败不宣称同步；A1 1-5 sync 写失败不计 synced；A2 1-12 读档未落盘不静默（含只读标签页）；B1 1-4 超限不上传不入队；B2 1-3 进度上报游客门禁；C1 1-4 `clear_slot_local` 闸门 + 游客可用；C2 1-4 墓碑跳过 + 估算不可用不误拒；D1 1-6 登出清队列与墓碑、保留本地档；E1 1-4 补删信号 + 提示；F1 1-7 诊断读取校验和 + `.bak` 回退 + 两处调用方改造。
 
 **验证**：`t_p2_rest_fixes` 65/0、`p10_e2e_scene_restore` 全过、`t_deploy_web_build` 7/7（隔离后端 3100 + proxy 5080）、`test_api_auth_recovery` SKIP 退出 0；回归 `t_p2_queued_guest_clear` 49、`t_p1_delete_resurrection` 52、`t_p2_retry_delete` 85、`t_p2_checksum_tablock` 76、`t_p2_capacity` 41、`t_atomic_version` 62、`t_autosave_flush` 55、`t_server_time_sync` 34、`t_guest_gate` 46、`t_save_slot_target` 17、`t_logout_reset` 90、`t_save_cloud_sync` 13/0（fails=0）、`t_probe_menu_login` 4/4（mock 5411，清理段崩溃为既有）；CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 全程 5 行 / 1 guest / latest 2026-12-15 10:40:06.716。备份 `backups/p2_rest_20261225/`（7 文件，已 gitignore）。
+
+## 云端存档返回形状对齐：payload 原样 + `_meta` 信封（2026-12-25 第三轮）
+
+**背景**：上一轮发现 `backend/src/db/storage.js` 返回「payload 展开 + 信封字段（`id`/`user_id`/`updated_at`/`created_at`）平铺顶层」且 `timestamp` 列（整数秒）覆盖 payload 值 → 客户端 `seal_payload` 的 checksum 在真实后端下必不符 → 云端读档/同步全被跳过。本轮把后端也改对，并同步客户端解析。
+
+**返回形状（两端一致）**：`{ ...payload 原样平铺, _meta: { id, user_id, case_id, slot, timestamp, created_at, updated_at } }`。选「payload 平铺 + `_meta`」而非「嵌套 `payload` 键」是因为 `backend/tests/api_test.js` 断言 `data.save.scene_id` / `clue_count` 等顶层字段（不动测试即可通过）。
+
+**后端 `backend/src/db/storage.js`**：
+- 新增模块级 `saveEnvelope(row)`（L72-82）供两个存储类共用（注意：`_rowToSave` 在 SQLiteStorage、`_expandSaveRow` 在 SupabaseStorage，不能写成某类的 `this.` 方法）。
+- SQLite `_rowToSave`（L342-374）：payload 能解析为**非空对象**就**原样**使用（删掉了原先用列值覆盖 `id/user_id/case_id/slot/timestamp/updated_at` 的逻辑）；旧行无 payload 才从列组装（补 `slot`/`timestamp`）；统一 `return { ...payload, _meta: saveEnvelope(row) }`。
+- Supabase `_expandSaveRow`（L721-726）：`payload` 为对象则原样，否则 `{}`；`return { ...payload, _meta: saveEnvelope(row) }`。
+- `upsertSave` 存储侧未改（仍 `JSON.stringify(saveData)` 整档入 payload jsonb / TEXT）；列 `timestamp` 仍由 `toEpochSeconds` floor 成整数秒，只进 `_meta`，不再回写 payload。真实库表结构未改。
+
+**客户端 `godot_project/autoload/save_manager.gd`**：
+- 新增 `CLOUD_ENVELOPE_KEYS := ["id", "user_id", "updated_at", "created_at"]` 与 `_split_cloud_save(raw) -> {payload, meta}`：有 `_meta` 就取它并 erase；否则把信封平铺键搬到 meta 并 erase（兼容旧后端/mock 旧形状）。
+- `_fetch_slot_from_server` 返回 `_split_cloud_save` 结果；`_restore_slot_from_server` / `_sync_body` / `_load_from_server` 改从 `meta` 取 `updated_at` / `slot` / `id`；`_with_server_stamp(save, updated_at := "")` 新增可选参数。
+- `_cloud_payload_corrupt` 的「去信封字段复核」**保留**为旧数据兜底（改用 `CLOUD_ENVELOPE_KEYS`）。
+
+**mock 对齐**：`godot_project/tools/mock_backend.py` GET `/api/saves/slot/<n>` 改为返回 `_meta` 信封（不再把 `updated_at` 平铺顶层），与真实后端同形状；回归因此同时覆盖客户端新形状路径。
+
+**旧数据兼容**：真实库 5 行全部早于 checksum 功能（`payload ? 'checksum'` 计数 0）→ 客户端 `_is_readable_payload` 放行，改动后照常可读；其中一行 payload 内 timestamp 带小数（`1797302406.399`）但无 checksum 故不受影响。若将来出现「带小数 timestamp + 有 checksum」的历史行：严格校验失败 → 去信封复核仍失败 → 判损坏拒绝读并回退 `.bak`（不静默丢数据）。
+
+**新探针 `godot_project/tools/t_cloud_payload_roundtrip.gd`（25 断言，哨兵 `CLOUD_PAYLOAD_ROUNDTRIP_OK`）**：`E2E_BASE` 为空 → SKIP 并 `quit(0)`（不写真实库）；设置时注册隔离后端唯一测试账号（用户名/邮箱带时间戳防 409）→ `save_game()` 上传 → 原始 GET 校验 `_meta` 存在、顶层无信封键、payload 去 `_meta` 后 `verify_payload_checksum` **直接通过**（不走兜底）、服务端 JSON 文本 `"timestamp":<int>` 无小数点、`_meta` 字段对齐 → 清本地走新形状恢复（无校验错误、落盘文件无 `_meta`、`server_updated_at` 来自 `_meta.updated_at`、主档校验和有效）→ 旧形状兼容（信封平铺：严格校验失败但 `_cloud_payload_corrupt` 兜底放行、`_split_cloud_save` 剥后校验通过）→ DELETE 清理。
+
+**验证**：隔离后端 `PORT=3100 SQLITE_PATH=/tmp/payload_align.db STORAGE_MODE=local node src/server.js` + `TEST_BASE_URL=http://127.0.0.1:3100 node tests/api_test.js` → 20/0；`E2E_BASE=http://127.0.0.1:3100` 跑探针 → 25/0 `CLOUD_PAYLOAD_ROUNDTRIP_OK`；两实现直接单测（`_rowToSave`/`_expandSaveRow` 四种情形）形状一致；`t_deploy_web_build` 7/7（proxy 5080 → 3100）；回归全绿：`t_p2_rest_fixes` 65、`t_p2_queued_guest_clear` 49、`t_p1_delete_resurrection` 52、`t_p2_retry_delete` 85、`t_p2_checksum_tablock` 76、`t_p2_capacity` 41、`t_atomic_version` 62、`t_autosave_flush` 55、`t_server_time_sync` 34、`t_guest_gate` 46、`t_save_slot_target` 17、`t_logout_reset` 90、`t_save_cloud_sync` 13/0（fails=0）、`t_probe_menu_login` 4/4（清理段崩溃既有）；CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 5 行 / 1 guest / latest 2026-12-15 10:40:06.716 / 0 checksum 行，全程未写。备份 `backups/payload_align_20261225/`（已 gitignore）。
+**运维提醒**：`scripts/run_ci.sh` 会 `pkill -f "src/server.js"` → 会连带杀掉隔离后端和 3000 预览后端，CI 后需重启 3000（`cd backend && setsid nohup node src/server.js > /tmp/coze-backend.log 2>&1 < /dev/null &`）并验 3000/5000 `/api/health`。

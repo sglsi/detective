@@ -488,11 +488,10 @@ func payload_bytes(payload: Dictionary) -> int:
 func _cloud_payload_corrupt(slot: int, save: Dictionary) -> bool:
 	if verify_payload_checksum(save):
 		return false
-	# 后端返回的存档是「payload 展开 + 服务端信封字段」（id / user_id / updated_at，
-	# 见 backend storage.js `_rowToSave` / `_expandSaveRow`）→ 去掉信封字段复核一次，
-	# 否则所有经真实后端的云端档都会被误判成损坏。
+	# 兼容兜底：老形状响应把服务端信封字段（id / user_id / updated_at）平铺进了 payload 顶层
+	# （改动前的 backend storage.js / mock），去掉信封字段复核一次。
 	var stripped := save.duplicate(true)
-	for k in ["id", "user_id", "updated_at", "created_at"]:
+	for k in CLOUD_ENVELOPE_KEYS:
 		stripped.erase(k)
 	if verify_payload_checksum(stripped):
 		return false
@@ -503,6 +502,25 @@ func _cloud_payload_corrupt(slot: int, save: Dictionary) -> bool:
 	if UIManager:
 		UIManager.show_warning(msg)
 	return true
+
+## 服务端信封字段（旧形状里平铺在 payload 顶层，不属于 payload 内容、不参与校验和）
+const CLOUD_ENVELOPE_KEYS := ["id", "user_id", "updated_at", "created_at"]
+
+## 拆云端返回的存档：payload（校验和覆盖的内容，原样）与信封（服务端元数据 id/updated_at…）
+## 新形状：payload 原样平铺 + `_meta`；旧形状（老后端 / mock）：信封字段平铺在顶层 → 剥掉
+func _split_cloud_save(raw: Dictionary) -> Dictionary:
+	var payload: Dictionary = raw.duplicate(true)
+	var meta: Dictionary = {}
+	var m = payload.get("_meta", null)
+	if m is Dictionary:
+		meta = m.duplicate(true)
+		payload.erase("_meta")
+	else:
+		for k in CLOUD_ENVELOPE_KEYS:
+			if payload.has(k):
+				meta[k] = payload[k]
+				payload.erase(k)
+	return {"payload": payload, "meta": meta}
 
 # ============ 跨标签页独占锁 ============
 
@@ -1476,9 +1494,12 @@ func _stamp_server_time(slot: int, server_updated_at: String) -> Dictionary:
 	return {"error": false, "message": ""}
 
 ## 云端来的存档落地前打上服务端时间戳（本地不再 dirty）
-func _with_server_stamp(save: Dictionary) -> Dictionary:
+func _with_server_stamp(save: Dictionary, updated_at: String = "") -> Dictionary:
 	var out := save.duplicate(true)
-	out["server_updated_at"] = str(save.get("updated_at", ""))
+	var stamp := updated_at
+	if stamp.is_empty():
+		stamp = str(save.get("updated_at", ""))
+	out["server_updated_at"] = stamp
 	out["local_dirty"] = false
 	return out
 
@@ -1529,14 +1550,19 @@ func _fetch_slot_from_server(slot: int) -> Dictionary:
 	var res = await APIManager.get_save_slot(slot)
 	if res.get("error", true):
 		return {}
-	var save = res.get("data", {}).get("save", {})
-	return save if save is Dictionary else {}
+	var raw = res.get("data", {}).get("save", {})
+	if not raw is Dictionary or raw.is_empty():
+		return {}
+	# 返回 {"payload": 原样 payload, "meta": 服务端信封}
+	return _split_cloud_save(raw)
 
 ## 从云端恢复某槽位到本地缓存并载入游戏状态
 func _restore_slot_from_server(slot: int) -> bool:
-	var save := await _fetch_slot_from_server(slot)
-	if save.is_empty():
+	var fetched := await _fetch_slot_from_server(slot)
+	if fetched.is_empty():
 		return false
+	var save: Dictionary = fetched.get("payload", {})
+	var meta: Dictionary = fetched.get("meta", {})
 	# 云端 payload 走同一套版本闸门：高版本拒绝（不写本地、不覆盖本地档）
 	var prep := _prepare_payload_for_read(save)
 	if not prep.get("ok", false):
@@ -1545,13 +1571,13 @@ func _restore_slot_from_server(slot: int) -> bool:
 	# 校验和不符 = 云端档已损坏：不写本地（本地那份好的不被覆盖）、也不回传
 	if _cloud_payload_corrupt(slot, save):
 		return false
-	var stamped := _with_server_stamp(prep["data"])
+	var stamped := _with_server_stamp(prep["data"], str(meta.get("updated_at", "")))
 	_note_restore_write(slot, _write_slot_file(slot, stamped, false))
 	_restore_from_dict(stamped)
 	print("[SaveManager] 已从云端恢复存档 (槽位 ", slot, ")",
 		"" if last_restore_persisted else "（未落盘：" + last_restore_warning + "）")
 	SystemEventBus.emit_signal("game_loaded")
-	game_loaded.emit("slot_" + str(slot), save.get("case_id", ""))
+	game_loaded.emit("slot_" + str(slot), str(save.get("case_id", "")))
 	return true
 
 ## 最近一次读档是否成功落盘（false = 已载入内存但未落盘：只读标签页 / 写盘失败）
@@ -1650,9 +1676,11 @@ func _sync_body(force: bool) -> Dictionary:
 				if str(local_meta.get("server_updated_at", "")).is_empty() and not remote_updated.is_empty():
 					_stamp_server_time(slot, remote_updated)
 				continue
-		var save := await _fetch_slot_from_server(slot)
-		if save.is_empty():
+		var fetched := await _fetch_slot_from_server(slot)
+		if fetched.is_empty():
 			continue
+		var save: Dictionary = fetched.get("payload", {})
+		var remote_updated_at := str(fetched.get("meta", {}).get("updated_at", ""))
 		# 云端副本也要过版本闸门：更高版本的云端档不往本地落（不覆盖本地、不计 synced）
 		var prep := _prepare_payload_for_read(save)
 		if not prep.get("ok", false):
@@ -1661,7 +1689,7 @@ func _sync_body(force: bool) -> Dictionary:
 		# 校验和不符 = 云端档损坏：跳过该槽位（本地不写、也不把本地档传上去覆盖）
 		if _cloud_payload_corrupt(slot, save):
 			continue
-		var wr := _write_slot_file(slot, _with_server_stamp(prep["data"]), false)
+		var wr := _write_slot_file(slot, _with_server_stamp(prep["data"], remote_updated_at), false)
 		if wr.get("error", true):
 			# 写盘失败（容量不足/只读/IO）不能算「已同步」：计入 failed，不标该槽位为已同步
 			failed += 1
@@ -1826,26 +1854,30 @@ func _load_from_server() -> bool:
 		return false
 	
 	var data = result.get("data", {})
-	var save = data.get("save", {})
-	if save.is_empty():
+	var raw = data.get("save", {})
+	if not raw is Dictionary or raw.is_empty():
 		return false
+	var split := _split_cloud_save(raw)
+	var save: Dictionary = split.get("payload", {})
+	var meta: Dictionary = split.get("meta", {})
+	var slot_i := int(meta.get("slot", save.get("slot", 0)))
 	var prep := _prepare_payload_for_read(save)
 	if not prep.get("ok", false):
-		_reject_payload_read(int(save.get("slot", 0)), prep)
+		_reject_payload_read(slot_i, prep)
 		return false
-	if _cloud_payload_corrupt(int(save.get("slot", 0)), save):
+	if _cloud_payload_corrupt(slot_i, save):
 		return false
 	save = prep["data"]
 
 	# 云端较新才覆盖本地（按服务端时间），避免把进度往回退
 	var local_ms := server_time_ms(last_server_updated_at)
-	var server_ms := server_time_ms(str(save.get("updated_at", "")))
+	var server_ms := server_time_ms(str(meta.get("updated_at", "")))
 	if local_ms > 0 and server_ms > 0 and server_ms < local_ms:
 		print("[SaveManager] 云端存档较旧，保留本地缓存")
 		return false
 	
 	_restore_from_dict(save)
-	last_save_id = save.get("id", "")
+	last_save_id = str(meta.get("id", ""))
 	SystemEventBus.emit_signal("game_loaded")
 	game_loaded.emit(last_save_id, save.get("case_id", ""))
 	return true

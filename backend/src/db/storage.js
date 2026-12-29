@@ -65,6 +65,22 @@ function toEpochSeconds(value) {
   return Math.floor(n);
 }
 
+// 服务端信封：存档里 payload 之外的元数据（主键 / 归属 / 列级时间）。
+// 两种存储实现都把它放在返回对象的 `_meta` 里，绝不混进 payload 顶层——客户端的
+// checksum 覆盖 payload 自身（canonical JSON），顶层多一个键或多改一个值都会让
+// 云端档在客户端被判成「校验和不匹配」而整片跳过读档/同步。
+function saveEnvelope(row) {
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    case_id: row.case_id,
+    slot: row.slot ?? 0,
+    timestamp: row.timestamp ?? 0,
+    created_at: row.created_at ?? null,
+    updated_at: row.updated_at ?? null,
+  };
+}
+
 // ============================================================
 // SQLite 本地存储 (开发/CI)
 // ============================================================
@@ -317,19 +333,25 @@ class SQLiteStorage extends StorageAdapter {
 
   // --- Saves ---
   // 存档以完整 JSON payload 存储；旧行（无 payload）回退到分列字段组装。
+  //
+  // 返回形状 = payload 原样平铺 + 服务端信封 `_meta`。客户端 seal_payload 的 checksum
+  // 覆盖 payload 自身（canonical JSON），所以这里一个 payload 字段都不能改：
+  // 用列值覆盖 timestamp/slot/case_id 会改数值或类型，把 id/user_id/updated_at 混进顶层
+  // 会多出键 → 客户端校验和必然不符 → 云端读档/同步被整片判成「存档损坏」。
+  // 信封字段（客户端要用的服务端时间/主键/归属）统一放 `_meta`，不参与校验和。
   _rowToSave(row) {
     if (!row) return null;
-    let expanded = {};
+    let payload = null;
     try {
-      const payload = JSON.parse(row.payload || '{}');
-      if (payload && typeof payload === 'object' && Object.keys(payload).length > 0) {
-        expanded = payload;
+      const parsed = JSON.parse(row.payload || '{}');
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length > 0) {
+        payload = parsed;
       }
     } catch (e) {
       // payload 损坏时回退到分列字段
     }
-    if (Object.keys(expanded).length === 0) {
-      expanded = {
+    if (!payload) {
+      payload = {
         save_version: row.save_version,
         case_id: row.case_id,
         scene_id: row.scene_id,
@@ -344,15 +366,11 @@ class SQLiteStorage extends StorageAdapter {
         clue_states: JSON.parse(row.clue_states || '{}'),
         game_time: row.game_time,
         metadata: JSON.parse(row.metadata || '{}'),
+        slot: row.slot ?? 0,
+        timestamp: row.timestamp ?? 0,
       };
     }
-    expanded.id = row.id;
-    expanded.user_id = row.user_id;
-    expanded.case_id = row.case_id;
-    expanded.slot = row.slot ?? 0;
-    expanded.timestamp = row.timestamp ?? 0;
-    expanded.updated_at = row.updated_at;
-    return expanded;
+    return { ...payload, _meta: saveEnvelope(row) };
   }
 
   async upsertSave(userId, saveData) {
@@ -698,19 +716,13 @@ class SupabaseStorage extends StorageAdapter {
     });
   }
 
-  // 把行展开成客户端可直接消费的完整存档字典（payload 顶层化）
+  // 把行展开成客户端可直接消费的存档字典：payload 原样平铺 + 服务端信封 `_meta`
+  // （形状与 SQLite 实现的 `_rowToSave` 保持一致；原因见那里的注释）
   _expandSaveRow(row) {
     if (!row) return null;
-    const payload = row.payload || {};
-    const expanded = {};
-    for (const k of Object.keys(payload)) expanded[k] = payload[k];
-    expanded.id = row.id;
-    expanded.user_id = row.user_id;
-    expanded.case_id = row.case_id;
-    expanded.slot = row.slot;
-    expanded.timestamp = row.timestamp;
-    expanded.updated_at = row.updated_at;
-    return expanded;
+    const payload = (row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload))
+      ? row.payload : {};
+    return { ...payload, _meta: saveEnvelope(row) };
   }
 
   async getLatestSave(userId, caseId) {

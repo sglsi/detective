@@ -164,8 +164,18 @@ class Handler(BaseHTTPRequestHandler):
             if payload is None:
                 self._send(404, {"error": "该槽位没有存档"})
             else:
+                # 与真实后端 storage.js 同形状：payload 原样平铺 + 服务端信封 `_meta`
+                # （信封混进 payload 顶层会让客户端 checksum 必错）
                 out = dict(payload)
-                out["updated_at"] = _cloud_updated_at(payload)
+                out["_meta"] = {
+                    "id": "mock-%s-%s" % (key, slot),
+                    "user_id": key,
+                    "case_id": payload.get("case_id", ""),
+                    "slot": slot,
+                    "timestamp": int(payload.get("timestamp", 0)),
+                    "created_at": _cloud_updated_at(payload),
+                    "updated_at": _cloud_updated_at(payload),
+                }
                 self._send(200, {"save": out})
             return
         if path.startswith("/api/progress"):
