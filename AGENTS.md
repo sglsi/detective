@@ -211,7 +211,7 @@
 - **服务端口**：5000（静态入口）+ 3000（后端 API）
 - **对外静态服务必须带 `/api` 反代**：裸 `python3 -m http.server` / 裸静态服务不代理 `/api/*` → 前端注册/登录/游客会话全部 404（2026-10-26 修正 coze-deploy-run.sh）。部署走 `scripts/web_static_server.js`（纯 Node），本地预览走 `proxy_server.py`（python），两者行为等价（2026-12-31，见文末章节）
 - **正式域名的静态目录 = `godot_project/web_build`（2026-12-14 修正）**：此前 `coze-deploy-run.sh` 指向 `web_prototype`，那是 7-21 的纯静态教学关原型（只调 `/api/auth/*`，无 `/api/saves`）→ 正式域名**完全没有存档功能**。现已与预览一致服务 Godot Web 导出产物；`web_prototype/` 仅保留为原型参考，不参与部署。
-- **部署产物校验**：`coze-deploy-build.sh` 会检查 `web_build/{index.html,index.js,index.wasm,index.pck}`，缺失直接构建失败——`index.pck`/`index.wasm` 在 `.gitignore` 里，若部署快照丢了大文件，原先表现为白屏且无任何报错线索。
+- **部署产物校验**：`coze-deploy-build.sh` 会检查 `web_build/{index.html,index.js,index.wasm,index.pck}`，缺失直接构建失败——`index.pck`/`index.wasm` 在 `.gitignore` 里，部署代码包只含 git 跟踪文件 → **两产物镜像在 `godot_project/deploy_artifacts/`（wasm 单文件 + pck 4 分片 + `SHA256SUMS`），构建期按需还原并校验 sha256**（2026-12-31，见文末章节）。
 - **`proxy_server.py` 反代必须带 `Content-Length`（2026-12-14）**：缺失时响应退化为 EOF 定界，Godot 原生 HTTPClient 解析不出 body（报「响应解析失败」），浏览器 fetch 只是侥幸能用。
 - **入口重定向用 pck 版本戳**：`_BUILD_STAMP_RE` 现已同时匹配 `"mainPack":"index.pck?v=…"` 与导出模板的 `'mainPack': 'index.pck?v=…'`，`/`、`/index.html` 会 302 到 `/index.html?v=<pck版本>`，绕开浏览器缓存的旧入口。
 - **部署改动备份**：`backend/data/backups/deploy_<时间戳>/`（含 `.coze`、三个 coze-*.sh、`proxy_server.py`）。
@@ -1604,3 +1604,14 @@ $G --headless --path godot_project --export-release "Web" /workspace/projects/go
 - 隔离后端 `PORT=3100 SQLITE_PATH=/tmp/probe_iso.db STORAGE_MODE=local` + `BACKEND_URL=http://127.0.0.1:3100 node scripts/web_static_server.js --port 5080`：`t_deploy_web_build` **7/7**（`DEPLOY_WEB_BUILD_OK`）、`t_cloud_payload_roundtrip` **25/0**（`CLOUD_PAYLOAD_ROUNDTRIP_OK`）→ 经 node 静态服务的完整存档链路可用。
 - CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 仍 5 行 / 1 guest / latest 2026-12-15 10:40:06.716（未写）。
 - **注意**：部署 `[deploy]` 已不再依赖 python，但平台仍要求 `.coze` 有 `app_id` 且 prod 库建表才可能部署成功（本机 CLI 为 `coze-dev 0.1.9`，无 `coze code` 子命令）。
+
+## 部署代码包不含 gitignore 产物 → deploy_artifacts 镜像（2026-12-31 第二次部署失败修复）
+
+**报错**：部署 `[build] [runtime_pkg]` 阶段 `[coze-deploy-build] ERROR 缺少 Web 构建产物 godot_project/web_build/index.wasm` → `sandbox exec exit code 1`。pnpm 从零下载 114 包说明构建跑在干净环境，`[package] [code]` 只打包 **git 跟踪文件**；`godot_project/web_build/index.wasm`（.gitignore L45）、`index.pck`（L27）与整个 `web_build/`（L64）都被排除 → 构建期校验必挂。
+
+**方案（镜像 + 构建期还原）**：
+- 新增 `godot_project/deploy_artifacts/`（**入库**，`.gdignore` 防止 Godot 扫描）：`index.wasm`（39,513,091 B 单文件）、`index.pck.part-000..003`（每片 39,937,696 B，4 片拼起来正好 159,750,784 B，单片 <50MB 避开 GitHub 单文件 100MB 硬限制）、`SHA256SUMS`（`index.wasm` = `35116f68…01277`，`index.pck` = `74e5e3a9…f6b6b2`）。
+- `scripts/coze-deploy-build.sh`：校验前 `restore_artifact`（wasm 缺 → cp；pck 缺 → `cat part-*` 拼接）→ 存在性校验 → `verify_sha256`（按 `SHA256SUMS` 比对，不匹配直接 exit 1 并提示分片缺失/截断）。
+- 本地验证：移走 `web_build/{index.pck,index.wasm}` 后跑 build → 自动还原 + sha256 通过 + 大小 159,750,784 / 39,513,091；把 part-003 截断 1KB → 报 `index.pck sha256 不匹配 want=74e5… got=f43b…` 并 exit 1。
+
+**后续重导 Web 构建时**：必须同步刷新镜像（`cp web_build/index.wasm deploy_artifacts/index.wasm`、`split -b 39937696 -d -a 3 --numeric-suffixes=0 web_build/index.pck deploy_artifacts/index.pck.part-`、重写 `SHA256SUMS`），否则构建期 sha256 校验会拦住旧镜像。`web_build/index.pck` 与 `index.wasm` 仍保持 gitignore（不入库），git 里只有镜像。
