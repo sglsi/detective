@@ -1,7 +1,7 @@
 [project]
 sub_id = "97a100c5"
 name = "victorian-london-detective"
-requires = ["nodejs-24", "python-3.12"]
+requires = ["nodejs-24"]
 project_type = "web"
 
 [preview]

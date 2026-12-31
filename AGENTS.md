@@ -207,9 +207,9 @@
 
 - **deploy.profile**：`kind = "service"`, `flavor = "web"`
 - **部署入口**：`scripts/coze-deploy-build.sh` + `scripts/coze-deploy-run.sh`
-- **运行时**：`nodejs-24`, `python-3.12`
+- **运行时**：`nodejs-24`（**只声明一个**，见下条）
 - **服务端口**：5000（静态入口）+ 3000（后端 API）
-- **对外静态服务必须用 `proxy_server.py`**：裸 `python3 -m http.server` 不代理 `/api/*` → 前端注册/登录/游客会话全部 404（2026-10-26 修正 coze-deploy-run.sh）
+- **对外静态服务必须带 `/api` 反代**：裸 `python3 -m http.server` / 裸静态服务不代理 `/api/*` → 前端注册/登录/游客会话全部 404（2026-10-26 修正 coze-deploy-run.sh）。部署走 `scripts/web_static_server.js`（纯 Node），本地预览走 `proxy_server.py`（python），两者行为等价（2026-12-31，见文末章节）
 - **正式域名的静态目录 = `godot_project/web_build`（2026-12-14 修正）**：此前 `coze-deploy-run.sh` 指向 `web_prototype`，那是 7-21 的纯静态教学关原型（只调 `/api/auth/*`，无 `/api/saves`）→ 正式域名**完全没有存档功能**。现已与预览一致服务 Godot Web 导出产物；`web_prototype/` 仅保留为原型参考，不参与部署。
 - **部署产物校验**：`coze-deploy-build.sh` 会检查 `web_build/{index.html,index.js,index.wasm,index.pck}`，缺失直接构建失败——`index.pck`/`index.wasm` 在 `.gitignore` 里，若部署快照丢了大文件，原先表现为白屏且无任何报错线索。
 - **`proxy_server.py` 反代必须带 `Content-Length`（2026-12-14）**：缺失时响应退化为 EOF 定界，Godot 原生 HTTPClient 解析不出 body（报「响应解析失败」），浏览器 fetch 只是侥幸能用。
@@ -1587,3 +1587,20 @@ $G --headless --path godot_project --export-release "Web" /workspace/projects/go
 **产物**：`index.pck` 159,750,784 B @ 2026-12-31 08:22（+185,232 B）；`index.html` 7,119 B（tracked，本次唯一 git 改动）；`index.wasm` 39,513,091 B 未变。`web_build/` 整体在 `.gitignore`（L64），但 index.html/index.js/worklets/图标是历史已跟踪文件——按现状只提交 index.html。
 
 **校验**：pck 内 `_meta` 出现 17 次（旧 6）、`存档过大（%dKB` 1 次、`离线删除的存档已在云端删除` 2 次、函数名 `read_slot_for_diagnostic` / `_split_cloud_save` 各 1 次 → 确认为当前源码导出。探针：`t_deploy_web_build` 7/7（隔离后端 3100 + proxy 5080）、`t_cloud_payload_roundtrip` 25/0（`CLOUD_PAYLOAD_ROUNDTRIP_OK`）；playwright 打开 `http://127.0.0.1:5080/` 35s：canvas 就绪、零 console error、客户端发出 `GET /api/health`（证明新 pck 在跑）。CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 5 行 / 1 guest / latest 2026-12-15 10:40:06.716 / 0 checksum 行（未写）。预览 5000 现已服务新 pck（`Location: /index.html?v=20261231082217`，pck GET 159,750,784 B）。
+
+## 部署运行时收成单 Node（E5000 修复，2026-12-31）
+
+**背景**：`coze code deploy <app_id>` 实测报 `E5000 UNEXPECTED_ERROR / biz error: resolve deploy profile failed, err: project.requires only supports one runtime requirement for now`。根因：`.coze [project].requires = ["nodejs-24", "python-3.12"]` 声明了两个运行时，平台部署只接受一个；而部署链路里唯一需要 python 的地方就是 `scripts/coze-deploy-run.sh` 起 `proxy_server.py`。
+
+**改动**：
+- **新建 `scripts/web_static_server.js`（纯 Node，零第三方依赖，约 380 行）**：等价实现 `proxy_server.py` 的全部实际行为——静态文件 + 自定义 MIME 表（`MIME` + `FALLBACK_MIME` 对齐 python `mimetypes` 的 txt/xml/pdf/音视频/字体/压缩包等）/ 目录 301 与列表 / `If-Modified-Since` 304 / `/`、`/index.html` 302 到 `/index.html?v=<pck戳>`（`BUILD_STAMP_RE` 读 index.html 前 64KB，回退 mtime 再回退 `0`）/ `/kb/*` 扁平知识库路由（拒 `/` `\` `..`）/ `/api/*` 反代（透传 `Content-Type/Authorization/Accept/X-Guest-ID/Access-Control-Request-Method/Headers`，**覆盖** `X-Forwarded-For` 为客户端 IP，超时 30s，成功转发 6 个响应头 + 显式 `Content-Length`，后端 ≥400 只回 status + `Content-Length`，连不上回 502 JSON）/ 所有响应 `Cache-Control: no-store` + `Access-Control-Allow-Origin: *` / 错误页含 python 风格的 `Error code explanation` 行。参数 `--port`（默认 8080）、`--directory`（必填）、`--kb-dir`（env `KB_DIR`），反代目标 env `BACKEND_URL` 默认 `http://127.0.0.1:3000`。启动打印与 python 版同格式的 `[Proxy Server] ...` 日志 + `runtime: node (web_static_server.js)`。
+- **`.coze`**：`[project].requires` 改为 `["nodejs-24"]`（只删 python，其他字段未动）。
+- **`scripts/coze-deploy-run.sh`**：末行改为 `exec node "$PROJECT_DIR/scripts/web_static_server.js" --port 5000 --directory "$PROJECT_DIR/godot_project/web_build"`（其余未动）。`scripts/coze-preview-run.sh` 未动（本地预览仍用 python 版）。
+
+**等价性对照（同端口 5055 各跑一次，21 项 http.client 探测）**：17 项完全一致（状态码/Content-Type/Content-Length/Location/body md5）；差异 4 项均可解释——3 项是 `Access-Control-Allow-Origin` 重复次数（python `end_headers` 会叠出 `* | * | *`，node 只发一个 `*`）、1 项是 python 对 `POST /非api路径` 直接崩溃（`super().do_POST` 不存在 → 断连），node 回 501（改进）。404 错误页 body 与 python 逐字节一致（335 B，md5 `a2ae3eaedf7f44998f3639756a1725cc`）。目录行为一致（`/sub` 301→`/sub/`、`/sub/a.txt` `text/plain`、空目录列表、缺文件 404）。
+
+**验证**：
+- `bash scripts/coze-deploy-run.sh` 实跑（平台 env → Supabase 模式）：node 起 5000 + 后端 3000，`/`(follow) → 200 `text/html` final `/index.html?v=20261231082217`、`/index.wasm` 200 `application/wasm` 39,513,091、`/index.pck` 200 159,750,784、`/api/health` 200（body 与直连 3000 逐字段相等，仅 timestamp 不同）、`/kb/manifest.json` 200、`/nope.html` 404。
+- 隔离后端 `PORT=3100 SQLITE_PATH=/tmp/probe_iso.db STORAGE_MODE=local` + `BACKEND_URL=http://127.0.0.1:3100 node scripts/web_static_server.js --port 5080`：`t_deploy_web_build` **7/7**（`DEPLOY_WEB_BUILD_OK`）、`t_cloud_payload_roundtrip` **25/0**（`CLOUD_PAYLOAD_ROUNDTRIP_OK`）→ 经 node 静态服务的完整存档链路可用。
+- CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 仍 5 行 / 1 guest / latest 2026-12-15 10:40:06.716（未写）。
+- **注意**：部署 `[deploy]` 已不再依赖 python，但平台仍要求 `.coze` 有 `app_id` 且 prod 库建表才可能部署成功（本机 CLI 为 `coze-dev 0.1.9`，无 `coze code` 子命令）。

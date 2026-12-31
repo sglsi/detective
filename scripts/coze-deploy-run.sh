@@ -39,10 +39,15 @@ fi
 cd "$PROJECT_DIR"
 echo "[coze-deploy-run] 启动 Web 原型服务 (端口 5000)..."
 
-# 用 proxy_server.py 而非裸 http.server：前端会调用 /api/*（注册/登录/游客会话、云端存档），
-# 裸 http.server 不做代理 → 部署环境所有 API 请求 404。
+# 静态服务 + /api 反代必须走带代理的实现：前端会调用 /api/*（注册/登录/游客会话、云端存档），
+# 裸静态服务器不做代理 → 部署环境所有 API 请求 404。
 # 目录必须是 godot_project/web_build（Godot 导出产物）：正式域名此前服务 web_prototype，
 # 那是 7-21 的纯静态教学关原型，只调 /api/auth/*，没有 /api/saves → 线上完全没有存档功能。
 # 反代目标跟随 PORT，避免改了后端端口而代理仍指向 3000。
+#
+# 用 node 版 web_static_server.js 而不是 python 版 proxy_server.py：
+# 平台部署只接受一个运行时（.coze [project].requires = ["nodejs-24"]），
+# 声明两个运行时会在 deploy 时直接 E5000 "project.requires only supports one runtime"。
+# 两者行为等价（静态文件/MIME//api 反代//kb 路由/入口 302 版本戳），本地预览仍用 python 版。
 export BACKEND_URL="${BACKEND_URL:-http://127.0.0.1:$PORT}"
-exec python3 proxy_server.py --port 5000 --directory godot_project/web_build
+exec node "$PROJECT_DIR/scripts/web_static_server.js" --port 5000 --directory "$PROJECT_DIR/godot_project/web_build"
