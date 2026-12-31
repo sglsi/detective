@@ -44,8 +44,6 @@ const limiter = rateLimit({
   message: { error: '请求过于频繁，请稍后再试' },
 });
 app.use('/api/health', healthRoutes);
-// 【临时诊断路由】排查线上 5000 静态服务连不上用，排查完删除本行与 routes/diag.js（不经过限流器）
-app.use('/api/_diag', require('./routes/diag'));
 app.use('/api/', limiter);
 
 // ===== 路由 =====

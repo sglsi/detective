@@ -1631,3 +1631,20 @@ $G --headless --path godot_project --export-release "Web" /workspace/projects/go
 3. **`node` 不在 PATH / 版本不对**：`.coze requires = ["nodejs-24"]`，但 run 脚本若在无 node 的 PATH 下起 `nohup node ...` 会 127 退出（后端也用 node，若后端活着则排除）。**验证**：diag env 的 `PATH` / `NODE_*` + web 日志。
 4. **后台进程被容器回收**：`nohup &` 的静态进程不是主进程，容器若在脚本 `wait` 之前认为主进程退出会收掉子进程。**验证**：`ps aux` 里是否还有 `web_static_server.js` 进程、web 日志是否只有启动行后无输出。
 5. **平台要求监听 `_FAAS_RUNTIME_PORT`(9000) 或其它端口**：diag env 里能看到 `_BYTEFAAS_RUNTIME_PORT=9000`、`_FAAS_RUNTIME_PORT=9000`；但网关错误里明确拨的是 `:5000`，所以 5000 应是对外口（9000 为运行时保留，禁止占用）。
+
+## 线上 5000 端口冲突根因与修复（平台注入 PORT=5000，2026-12-31）
+
+**诊断结论（来自 `/api/_diag` 原文）**：部署环境注入 `PORT=5000`（同时有 `_BYTEFAAS_RUNTIME_PORT=5000`、`_FAAS_RUNTIME_PORT=5000`、`_FAAS_RUN_COMMAND=bash scripts/coze-deploy-run.sh`）。旧 run 脚本 `export PORT="${PORT:-3000}"` 直接吃了这个 5000 → **后端 node src/server.js 先绑了 5000**（`ss -ltnp` 里 5000 的进程是 MainThread/node）→ 静态服务绑 5000 时 `Error: listen EADDRINUSE: address already in use 0.0.0.0:5000` 秒退（`/tmp/coze-deploy-web.log`）→ 域名上 `/` 命中 Express 404「接口不存在」，其它时刻 connection refused。
+
+**修复（`scripts/coze-deploy-run.sh`）**：
+- 后端改用**内部固定端口** `BACKEND_PORT`（默认 **3001**），启动时显式 `PORT="$BACKEND_PORT" nohup node src/server.js ...`，屏蔽平台注入的 `PORT`；不再 `export PORT`。
+- 静态服务端口保持 `DEPLOY_RUN_PORT`（默认 5000 = 平台对外口），`BACKEND_URL="${BACKEND_URL:-http://127.0.0.1:$BACKEND_PORT}"` 传给 `web_static_server.js`。
+- 所有探测/日志/清理都改用这两个变量；起手 `kill_port.sh $DEPLOY_RUN_PORT` 与 `kill_port.sh $BACKEND_PORT`（后端口为 9000 时跳过，绝不碰 9000）保证幂等。
+- 去掉 `/tmp/coze-deploy-diag.txt` 写入段，只保留 `nohup` 静态服务 + 端口探测 echo（静态 `000` 时打印 web 日志尾 20 行）；末尾 `wait` 保活不变。
+- **临时诊断已删**：`backend/src/routes/diag.js` 删除，`server.js` 里 `/api/_diag` 挂载行删除（`/api/_diag` 现在 404）。
+- `scripts/coze-preview-run.sh` 未动（本地预览仍后端 3000 + python proxy 5000）。
+
+**验证（沙箱本地）**：
+- 模拟平台注入 `PORT=5000 DEPLOY_RUN_PORT=5000 bash scripts/coze-deploy-run.sh`：后端落 **3001**、静态落 **5000**（`ss -ltnp` 两者都是 node MainThread）；`/` → 302 `/index.html?v=20261231082217`、`/index.html?v=…` → 200 text/html 7119、`/api/health` → 200、`/index.pck` → 200 159,750,784 B、`/api/saves`（无鉴权）→ 401、`/api/_diag` → 404、`/kb/manifest.json` → 200。
+- 默认场景（不注入）同样：后端 3001、静态 5000，`/` 302、`/api/health` 200、`/api/saves` 401。
+- CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 5 行 / 1 guest / latest 2026-12-15 10:40:06.716（未写）。
