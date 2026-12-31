@@ -1570,3 +1570,20 @@ MOCK_URL=http://127.0.0.1:5399 GATE_BRANCH=cancel CLOUD_TS=1797470000 LOCAL_TS=1
 
 **验证**：隔离后端 `PORT=3100 SQLITE_PATH=/tmp/payload_align.db STORAGE_MODE=local node src/server.js` + `TEST_BASE_URL=http://127.0.0.1:3100 node tests/api_test.js` → 20/0；`E2E_BASE=http://127.0.0.1:3100` 跑探针 → 25/0 `CLOUD_PAYLOAD_ROUNDTRIP_OK`；两实现直接单测（`_rowToSave`/`_expandSaveRow` 四种情形）形状一致；`t_deploy_web_build` 7/7（proxy 5080 → 3100）；回归全绿：`t_p2_rest_fixes` 65、`t_p2_queued_guest_clear` 49、`t_p1_delete_resurrection` 52、`t_p2_retry_delete` 85、`t_p2_checksum_tablock` 76、`t_p2_capacity` 41、`t_atomic_version` 62、`t_autosave_flush` 55、`t_server_time_sync` 34、`t_guest_gate` 46、`t_save_slot_target` 17、`t_logout_reset` 90、`t_save_cloud_sync` 13/0（fails=0）、`t_probe_menu_login` 4/4（清理段崩溃既有）；CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 5 行 / 1 guest / latest 2026-12-15 10:40:06.716 / 0 checksum 行，全程未写。备份 `backups/payload_align_20261225/`（已 gitignore）。
 **运维提醒**：`scripts/run_ci.sh` 会 `pkill -f "src/server.js"` → 会连带杀掉隔离后端和 3000 预览后端，CI 后需重启 3000（`cd backend && setsid nohup node src/server.js > /tmp/coze-backend.log 2>&1 < /dev/null &`）并验 3000/5000 `/api/health`。
+
+## 重导 Web 构建（pck 陈旧与后端 `_meta` 不匹配，2026-12-31）
+
+**背景**：盘点发现 `godot_project/web_build/index.pck` 仍是 2026-12-24 08:18 的产物（159,565,552 B），不含 12-25（P1/P2 剩余项）与 12-29（payload 形状对齐）的客户端改动；pck 里搜不到「存档过大（…），未上传」「离线删除的存档已在云端删除」等 12-25 新增文案，只有 12-23 的标签页锁/校验和文案。后端已改为 `_meta` 信封形状 → 旧客户端校验和必不符 → 预览/线上云端读档会被整片判损坏跳过。
+
+**导出流程（沙箱实测可用）**：
+```bash
+bash godot_project/tools/godot/setup_godot.sh          # /root 非持久，模板软链丢失时幂等重建
+G=/workspace/projects/godot_project/tools/godot/editor_extract/Godot_v4.7.1-stable_linux.x86_64
+$G --headless --path godot_project --import
+$G --headless --path godot_project --export-release "Web" /workspace/projects/godot_project/web_build/index.html
+```
+导出后必须手工补回 `web_build/index.html` 的两处补丁（导出会冲掉）：`<head>` 内三行防缓存 meta；`GODOT_CONFIG` 里 `"mainPack":"index.pck?v=<YYYYMMDDHHMMSS>"`（本次 `v=20261231082217`）。`proxy_server.py` 的 `_BUILD_STAMP_RE` 从 index.html 抓这个戳做 302 重定向，缺戳则浏览器可能复用旧 pck。
+
+**产物**：`index.pck` 159,750,784 B @ 2026-12-31 08:22（+185,232 B）；`index.html` 7,119 B（tracked，本次唯一 git 改动）；`index.wasm` 39,513,091 B 未变。`web_build/` 整体在 `.gitignore`（L64），但 index.html/index.js/worklets/图标是历史已跟踪文件——按现状只提交 index.html。
+
+**校验**：pck 内 `_meta` 出现 17 次（旧 6）、`存档过大（%dKB` 1 次、`离线删除的存档已在云端删除` 2 次、函数名 `read_slot_for_diagnostic` / `_split_cloud_save` 各 1 次 → 确认为当前源码导出。探针：`t_deploy_web_build` 7/7（隔离后端 3100 + proxy 5080）、`t_cloud_payload_roundtrip` 25/0（`CLOUD_PAYLOAD_ROUNDTRIP_OK`）；playwright 打开 `http://127.0.0.1:5080/` 35s：canvas 就绪、零 console error、客户端发出 `GET /api/health`（证明新 pck 在跑）。CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 5 行 / 1 guest / latest 2026-12-15 10:40:06.716 / 0 checksum 行（未写）。预览 5000 现已服务新 pck（`Location: /index.html?v=20261231082217`，pck GET 159,750,784 B）。
