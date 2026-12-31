@@ -1615,3 +1615,19 @@ $G --headless --path godot_project --export-release "Web" /workspace/projects/go
 - 本地验证：移走 `web_build/{index.pck,index.wasm}` 后跑 build → 自动还原 + sha256 通过 + 大小 159,750,784 / 39,513,091；把 part-003 截断 1KB → 报 `index.pck sha256 不匹配 want=74e5… got=f43b…` 并 exit 1。
 
 **后续重导 Web 构建时**：必须同步刷新镜像（`cp web_build/index.wasm deploy_artifacts/index.wasm`、`split -b 39937696 -d -a 3 --numeric-suffixes=0 web_build/index.pck deploy_artifacts/index.pck.part-`、重写 `SHA256SUMS`），否则构建期 sha256 校验会拦住旧镜像。`web_build/index.pck` 与 `index.wasm` 仍保持 gitignore（不入库），git 里只有镜像。
+
+## 部署后线上 5000 静态服务连不上 → 临时自诊断（2026-12-31 第 3 次部署后）
+
+**现象**：`coze code deploy` 第 3 次 Succeeded（deployHistoryId `7725266578413207593`，commit `6e7f5e1`，域名 `https://4jgxgyn55j.coze.site`），`/api/health` 200，但 `/`、`/index.html`、`/kb/manifest.json` 要么 404 `{"error":"接口不存在"}`（Express 的 404 → 说明请求被路由到了 3000），要么 500 `function_proxy_error ... 5000: connect: connection refused` → **线上 5000 没有监听**（dev 预览域名 5000 的 python proxy 正常）。
+
+**改动（均为临时排查设施）**：
+- `scripts/coze-deploy-run.sh`：静态端口改读 `DEPLOY_RUN_PORT`（默认 5000，后端仍 `PORT` 默认 3000）；静态服务不再 `exec` 独占，改 `nohup node web_static_server.js --port $DEPLOY_RUN_PORT ... > /tmp/coze-deploy-web.log 2>&1 &` + `sleep 2` + 探测 `http://127.0.0.1:$DEPLOY_RUN_PORT/` 的状态码，把 env(port|deploy|node|storage) / `ss -ltnp` / 静态探测 + web 日志 / 后端探测 **追加**写入 `/tmp/coze-deploy-diag.txt`（带时间戳）；脚本末尾 `wait` 保活。日志路径常量：`/tmp/coze-deploy-web.log`、`/tmp/coze-deploy-backend.log`、`/tmp/coze-deploy-diag.txt`。
+- `backend/src/routes/diag.js`（**临时文件，排查完删除**）+ `server.js` 挂载 `app.use('/api/_diag', ...)`（在限流器之前，无需登录）：返回 `/tmp/coze-deploy-diag.txt` + 实时 `ps aux` + 实时 `ss -ltnp` + web 日志尾 50 行 + backend 日志尾 50 行，纯文本；只读（固定路径文件 + `execFileSync('ps'|'ss')`），不接参数；输出前对 `*KEY|TOKEN|SECRET|PASSWORD|DATABASE_URL*=` 打码。**问题定位后必须删掉 `routes/diag.js` 与 `server.js` 里的挂载行。**
+- 本地验证（隔离 `PORT=3210 DEPLOY_RUN_PORT=5090 SQLITE_PATH=/tmp/diag_test.db STORAGE_MODE=local`）：`/` → 302 `/index.html?v=…`、`/api/health` → 200、`/api/_diag` → 200 text/plain（含 diag 文件 + ps + ss + 日志尾）；经预览 5000 反代 `/api/_diag` 亦 200。
+
+**"为什么线上 5000 没起来"的候选原因（用 `/api/_diag` 可验证）**：
+1. **平台注入 `PORT`（最可疑）**：run 脚本 `export PORT="${PORT:-3000}"`，若部署环境注入 `PORT=5000`（web 服务常见）→ 后端先绑 5000，静态服务再绑 5000 → `EADDRINUSE` 秒退 → 5000 上是 Express（→ 404「接口不存在」），静态进程死掉（→ 其他实例/时刻 connection refused）。**验证**：diag 的 env 段看 `PORT=` 值，`ss -ltnp` 看 5000 的 pid 是 `node src/server.js` 还是 `web_static_server.js`，web 日志看是否有 `EADDRINUSE`。
+2. **`web_build` 目录缺产物**：构建期已校验并还原（`deploy_artifacts`），若 `index.html` 缺 → `web_static_server.js` 启动即抛错退出。**验证**：web 日志栈。
+3. **`node` 不在 PATH / 版本不对**：`.coze requires = ["nodejs-24"]`，但 run 脚本若在无 node 的 PATH 下起 `nohup node ...` 会 127 退出（后端也用 node，若后端活着则排除）。**验证**：diag env 的 `PATH` / `NODE_*` + web 日志。
+4. **后台进程被容器回收**：`nohup &` 的静态进程不是主进程，容器若在脚本 `wait` 之前认为主进程退出会收掉子进程。**验证**：`ps aux` 里是否还有 `web_static_server.js` 进程、web 日志是否只有启动行后无输出。
+5. **平台要求监听 `_FAAS_RUNTIME_PORT`(9000) 或其它端口**：diag env 里能看到 `_BYTEFAAS_RUNTIME_PORT=9000`、`_FAAS_RUNTIME_PORT=9000`；但网关错误里明确拨的是 `:5000`，所以 5000 应是对外口（9000 为运行时保留，禁止占用）。
