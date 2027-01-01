@@ -52,7 +52,7 @@ function parseArgs(argv) {
   const client = await ops.connect();
   try {
     const res = await ops.writeBackupFile({ client, tables, outDir: args.outDir, prefix: args.prefix });
-    const removed = ops.pruneOldFiles({ outDir: args.outDir, env: res.env, keep: args.keep });
+    const removed = ops.pruneOldFiles({ outDir: res.out_dir, env: res.env, keep: args.keep });
     if (removed.length) console.error(`[db_backup] 清理旧备份 ${removed.length} 个: ${removed.join(', ')}`);
 
     console.log(`[db_backup] env=${res.env} 表=${Object.keys(res.tables).length} 行=${res.total_rows} 文件=${res.file} (${res.size} B) all_match=${res.all_match}`);
@@ -60,6 +60,7 @@ function parseArgs(argv) {
       JSON.stringify({
         file: res.file,
         meta_file: res.meta_file,
+        out_dir: res.out_dir,
         size: res.size,
         env: res.env,
         backup_at: res.backup_at,

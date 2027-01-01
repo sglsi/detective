@@ -8,6 +8,7 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { Client } = require('pg');
 
@@ -21,7 +22,8 @@ const READ_ONLY_TABLES = ['health_check'];
 const BACKUP_TABLE = 'db_backups';
 const KEEP_BACKUP_ROWS = 14;
 const KEEP_BACKUP_FILES = 14;
-const DEFAULT_OUT_DIR = path.join(__dirname, '..', '..', 'data', 'backups');
+// 默认本地兜底目录：可用 DB_BACKUP_OUT_DIR 覆盖（测试/特殊部署）；不可写时 writeBackupFile 回退 os.tmpdir()
+const DEFAULT_OUT_DIR = process.env.DB_BACKUP_OUT_DIR || path.join(__dirname, '..', '..', 'data', 'backups');
 
 class BackupError extends Error {
   constructor(message) {
@@ -98,9 +100,34 @@ function tsStamp(d = new Date()) {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
+// 本地兜底目录：仓库相对路径不可写时（prod 运行时 cwd=/opt/bytefaas，backend/data 不存在且建不出来）
+// 回退到 os.tmpdir()；两处都不可写则由调用方容错跳过本地文件
+function fallbackOutDir() {
+  return path.join(os.tmpdir(), 'detective-db-backups');
+}
+
+function ensureOutDir(outDir) {
+  try {
+    fs.mkdirSync(outDir, { recursive: true });
+    return outDir;
+  } catch (e) {
+    const fb = fallbackOutDir();
+    if (outDir !== fb) {
+      try {
+        fs.mkdirSync(fb, { recursive: true });
+        console.warn(`[db_ops] WARN 备份目录不可写（${outDir}: ${e.code || e.message}），本地文件改写到 ${fb}`);
+        return fb;
+      } catch {
+        /* 回退目录也不可写 -> 抛出原错误，由调用方容错 */
+      }
+    }
+    throw e;
+  }
+}
+
 // 导出到本地 JSON 文件（含 .meta.json），写完回读自校验
 async function writeBackupFile({ client, tables = BUSINESS_TABLES, outDir = DEFAULT_OUT_DIR, env = detectEnv(), prefix = '' } = {}) {
-  fs.mkdirSync(outDir, { recursive: true });
+  outDir = ensureOutDir(outDir);
   const backupAt = new Date().toISOString();
   const data = await exportTables(client, tables);
   const counts = await countRows(client, tables);
@@ -149,6 +176,7 @@ async function writeBackupFile({ client, tables = BUSINESS_TABLES, outDir = DEFA
   return {
     file,
     meta_file: metaFile,
+    out_dir: outDir,
     size: meta.size,
     env,
     backup_at: backupAt,
@@ -193,7 +221,7 @@ async function pruneBackupRows(client, keep = KEEP_BACKUP_ROWS) {
 }
 
 // 备份一次：导出 5 表 -> 写 db_backups 一行 -> 裁剪保留 14 行 -> 本地文件兜底
-async function runBackup({ reason = 'scheduled', client = null, tables = BUSINESS_TABLES, outDir = DEFAULT_OUT_DIR, keepRows = KEEP_BACKUP_ROWS, writeLocal = true } = {}) {
+async function runBackup({ reason = 'scheduled', client = null, tables = BUSINESS_TABLES, outDir = DEFAULT_OUT_DIR, keepRows = KEEP_BACKUP_ROWS, writeLocal = true, filePrefix = '' } = {}) {
   const own = !client;
   const c = client || (await connect());
   try {
@@ -219,11 +247,11 @@ async function runBackup({ reason = 'scheduled', client = null, tables = BUSINES
     let localFile = null;
     if (writeLocal) {
       try {
-        const local = await writeBackupFile({ client: c, tables, outDir, env });
+        const local = await writeBackupFile({ client: c, tables, outDir, env, prefix: filePrefix });
         localFile = local.file;
-        pruneOldFiles({ outDir, env });
+        pruneOldFiles({ outDir: local.out_dir, env });
       } catch (e) {
-        console.error(`[db_ops] 本地兜底文件写入失败（不影响 db_backups 记录）: ${e.message}`);
+        console.warn(`[db_ops] WARN 本地兜底文件写入失败（已跳过，db_backups 记录不受影响）: ${e.message}`);
       }
     }
 
@@ -544,8 +572,16 @@ async function importBackup(payload, { apply = false, force = false, onlyMissing
     const result = { dry_run: !apply, apply, force, only_missing: onlyMissing, ...report };
 
     if (apply) {
-      const pre = await writeBackupFile({ client, prefix: 'pre_import', outDir });
-      result.pre_import_backup = { file: pre.file, size: pre.size, total_rows: pre.total_rows, all_match: pre.all_match };
+      // 预备份以 db_backups 行（reason='pre_import'）为准，本地文件只是兜底：
+      // 写文件失败（prod 目录不可写）不影响预备份落库，也不阻断导入
+      const pre = await runBackup({ reason: 'pre_import', client, outDir, filePrefix: 'pre_import' });
+      result.pre_import_backup = {
+        backup_id: pre.backup_id,
+        created_at: pre.created_at,
+        total_rows: pre.total_rows,
+        md5: pre.md5,
+        local_file: pre.local_file,
+      };
       await applyImport(client, report, ops, schemas);
       result.before = before;
       result.after = existing.length ? await countRows(client, existing) : {};
