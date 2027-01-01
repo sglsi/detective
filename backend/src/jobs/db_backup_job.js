@@ -13,15 +13,7 @@ const FIRST_DELAY_MS = 60 * 1000;
 const CHECK_INTERVAL_MS = 30 * 60 * 1000;
 const KEEP_ROWS = ops.KEEP_BACKUP_ROWS;
 
-// Asia/Shanghai 当天 00:00 对应的 UTC 时间
-function shanghaiDayStart(now = new Date()) {
-  const offsetMs = 8 * 60 * 60 * 1000;
-  const local = new Date(now.getTime() + offsetMs);
-  const y = local.getUTCFullYear();
-  const m = local.getUTCMonth();
-  const d = local.getUTCDate();
-  return new Date(Date.UTC(y, m, d) - offsetMs);
-}
+const shanghaiDayStart = ops.shanghaiDayStart;
 
 async function runTick() {
   let client = null;

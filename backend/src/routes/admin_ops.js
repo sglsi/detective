@@ -26,13 +26,36 @@ router.use((req, res, next) => {
   next();
 });
 
+// body 可选: { "reason": "scheduled"|"manual", "skipIfToday": true }
+// skipIfToday=true 且当天（Asia/Shanghai）已有 reason='scheduled' 行 -> 不新建，返回该行
 router.post('/db-backup', async (req, res) => {
   try {
-    const out = await ops.runBackup({ reason: 'manual', writeLocal: true });
-    console.log(`[admin] db-backup ok id=${out.backup_id} rows=${out.total_rows}`);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const reason = body.reason === 'scheduled' ? 'scheduled' : 'manual';
+    const skipIfToday = body.skipIfToday === true;
+    const out = await ops.backupOnce({ reason, skipIfToday, writeLocal: true });
+    if (out.skipped) {
+      const e = out.existing;
+      console.log(`[admin] db-backup skipped（今日已有 scheduled id=${e.id}）`);
+      return res.json({ ok: true, skipped: true, existing: { id: e.id, created_at: e.created_at, total_rows: e.total_rows, md5: e.md5 } });
+    }
+    console.log(`[admin] db-backup ok id=${out.backup_id} rows=${out.total_rows} reason=${reason}`);
     res.json({ ok: true, backup_id: out.backup_id, created_at: out.created_at, total_rows: out.total_rows, md5: out.md5 });
   } catch (e) {
     console.error('[admin] db-backup 失败:', e.message);
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+router.get('/db-backups', async (req, res) => {
+  try {
+    let limit = parseInt(req.query.limit, 10);
+    if (!Number.isFinite(limit)) limit = 5;
+    limit = Math.min(20, Math.max(1, limit));
+    const out = await ops.listBackups(limit);
+    res.json({ ok: true, total: out.total, items: out.items });
+  } catch (e) {
+    console.error('[admin] db-backups 失败:', e.message);
     res.status(500).json({ ok: false, error: e.message });
   }
 });

@@ -249,6 +249,62 @@ async function runBackup({ reason = 'scheduled', client = null, tables = BUSINES
 }
 
 // ============================================================
+// 备份状态查询（admin 接口 / 定时任务共用）
+// ============================================================
+
+// Asia/Shanghai 当天 00:00 对应的 UTC 时间
+function shanghaiDayStart(now = new Date()) {
+  const offsetMs = 8 * 60 * 60 * 1000;
+  const local = new Date(now.getTime() + offsetMs);
+  return new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) - offsetMs);
+}
+
+async function findTodayScheduledBackup(client) {
+  const r = await client.query(
+    `SELECT id, created_at, total_rows, md5 FROM public.${BACKUP_TABLE}
+      WHERE reason = 'scheduled' AND created_at >= $1 ORDER BY id DESC LIMIT 1`,
+    [shanghaiDayStart().toISOString()]
+  );
+  return r.rows[0] || null;
+}
+
+async function listBackups(limit = 5) {
+  const client = await connect();
+  try {
+    const total = await client.query(`SELECT count(*)::int AS n FROM public.${BACKUP_TABLE}`);
+    const items = await client.query(
+      `SELECT id, created_at, reason, total_rows, md5 FROM public.${BACKUP_TABLE} ORDER BY id DESC LIMIT $1`,
+      [limit]
+    );
+    return { total: total.rows[0].n, items: items.rows };
+  } finally {
+    try {
+      await client.end();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// 幂等备份入口：skipIfToday=true 且当天已有 scheduled 行 -> 不新建，返回该行
+async function backupOnce({ reason = 'manual', skipIfToday = false, writeLocal = true } = {}) {
+  const client = await connect();
+  try {
+    if (skipIfToday) {
+      const existing = await findTodayScheduledBackup(client);
+      if (existing) return { ok: true, skipped: true, existing };
+    }
+    return await runBackup({ reason, client, writeLocal });
+  } finally {
+    try {
+      await client.end();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// ============================================================
 // 合并导入
 // ============================================================
 
@@ -525,6 +581,10 @@ module.exports = {
   pruneOldFiles,
   pruneBackupRows,
   runBackup,
+  shanghaiDayStart,
+  findTodayScheduledBackup,
+  listBackups,
+  backupOnce,
   validateBackup,
   planImport,
   applyImport,
