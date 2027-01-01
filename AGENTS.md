@@ -1648,3 +1648,45 @@ $G --headless --path godot_project --export-release "Web" /workspace/projects/go
 - 模拟平台注入 `PORT=5000 DEPLOY_RUN_PORT=5000 bash scripts/coze-deploy-run.sh`：后端落 **3001**、静态落 **5000**（`ss -ltnp` 两者都是 node MainThread）；`/` → 302 `/index.html?v=20261231082217`、`/index.html?v=…` → 200 text/html 7119、`/api/health` → 200、`/index.pck` → 200 159,750,784 B、`/api/saves`（无鉴权）→ 401、`/api/_diag` → 404、`/kb/manifest.json` → 200。
 - 默认场景（不注入）同样：后端 3001、静态 5000，`/` 302、`/api/health` 200、`/api/saves` 401。
 - CI 31 通过 / 1 跳过 / 0 失败；真实库 `game_saves` 5 行 / 1 guest / latest 2026-12-15 10:40:06.716（未写）。
+
+## 数据迁移与备份（2027-01-01）
+
+**背景**：dev 库与 prod 库是不同实例（prod 是 dev 的克隆，但已上线接收真实写入）→ 迁移只能「只补缺、不覆盖更新的行」，**严禁整表覆盖**。沙箱只有 dev 的 `PGDATABASE_URL`，**没有 prod 连接串**，也没有 `pg_dump`/`psql`/`crontab` → 导出/导入都走 `pg` 直连的 Node 脚本，prod 侧通过管理接口 HTTP 推入。
+
+**代码组成**：
+- `backend/src/db/db_ops.js`：共享核心（白名单 `BUSINESS_TABLES` = profiles / game_saves / case_progress / legacy_password_hashes / health_check；`dbUrl()` 顺序 `PGDATABASE_URL || DATABASE_URL || SUPABASE_DB_URL` 同 ensure_schema；`detectEnv()` 优先 `COZE_PROJECT_ENV`（DEV→dev，prod→prod）再回退 `COZE_SERVER_ENV`，都没有 → dev；`exportTables` 用 `jsonb_agg(to_jsonb(x))`；`runBackup` = 导出 5 表 → `db_backups` 插一行 → 裁剪保留 14 行 → 本地文件兜底）。
+- `backend/scripts/db_backup.js`：全量导出。`node backend/scripts/db_backup.js [--out-dir DIR] [--keep N] [--tables a,b] [--prefix pre_import]`。产出 `backend/data/backups/db_<env>_<YYYYMMDD_HHMMSS>.json` + `.meta.json`（`{backup_at,file,size,env,tables:{<表>:{rows,md5}},total_rows,all_match}`），写完回读自校验（行数 vs `count(*)`，不一致 exit 1）；`--keep`（默认 14）**只清 `db_<env>_<时间戳>.json` 命名模式的旧文件**，历史文件 `db_dev_20261231.json` / `deploy_*` / `web_prototype_*` 不动；末行打印 JSON 摘要；不打印行内容（含用户邮箱）。
+- `backend/scripts/db_import.js`：幂等合并导入。`node backend/scripts/db_import.js <backup.json> [--apply] [--force] [--only-missing]`，**默认 dry-run**。主键查 `information_schema`（不硬编码）；无主键表退化为「整行所有列匹配」；合并规则：目标无此行 → insert；已有 → 比 `updated_at`（无则 `created_at`）源更新才 update，否则 skip（保留目标）；两边都无时间戳 → skip（`--force` 才覆盖）；`--only-missing` 只插不更新。`--apply` 先自动备份（`db_<env>_pre_import_<时间戳>.json`）→ 单事务 + 每行 SAVEPOINT（外键/约束失败只回滚该行并记入 `errors`，不中断其他行/表）→ 打印 before/after 行数。只接受 5 表白名单（其他表名 exit 1 / HTTP 400）。
+- `backend/src/jobs/db_backup_job.js`：进程内定时备份。启动 60s 后首检、之后每 30 分钟检查；按 Asia/Shanghai 当天是否已有 `reason='scheduled'` 行决定是否备份（已跑过当天就跳过，已实测二次 tick 不新增）；保留 14 行；全程 try/catch 只打日志。`STORAGE_MODE=local` 或无连接串时跳过。`server.js` 的 `startServer()` 里在 ensureSchema/storage_guard 之后启动。
+- `backend/src/routes/admin_ops.js`：挂 `/api/admin`（在全局 `express.json({limit:'1mb'})` **之前**、限流器之前，自带 `express.json({limit:'16mb'})`）。`ADMIN_TOKEN` 未配置 → 整个 `/api/admin` 404；`x-admin-token` 不匹配 → 401（`timingSafeEqual`）；日志只打计数，不打 token/请求体。
+  - `POST /api/admin/db-backup` → 立即备份（reason=manual），返回 `{ok, backup_id, created_at, total_rows, md5}`。
+  - `POST /api/admin/db-import`（body = 备份 JSON）→ 不带 `?apply=1` 只返回 dry-run diff 报告；`?apply=1` 才写；可选 `?force=1`、`?only_missing=1`。
+- `backend/src/db/ensure_schema.js`：新增 `db_backups` 表（`id bigserial PK / created_at / env / reason / total_rows / md5 / meta jsonb / tables jsonb`，RLS on 且无 policy，`idx_db_backups_created_at`），已加入 `REQUIRED` → 沙箱重建自动补建。
+
+**`health_check` 是平台只读表**：当前连接角色对其无 INSERT/UPDATE/DELETE 权限 → 只导出不导入（导入报告里 `notes: 平台只读表，仅导出不导入`，计入 skip 不计 failed）。
+
+**迁移流程（dev → prod）**：
+```bash
+# 1. 沙箱导出（含 .meta.json 自校验）
+node backend/scripts/db_backup.js
+# 2. 先看 diff（dry-run，不写 prod）
+curl -sS -X POST "https://4jgxgyn55j.coze.site/api/admin/db-import" \
+  -H "x-admin-token: $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  --data-binary @backend/data/backups/db_dev_<时间戳>.json
+# 3. 核对 diff 后写入（会先自动 pre_import 备份 + 打印 before/after 行数）
+curl -sS -X POST "https://4jgxgyn55j.coze.site/api/admin/db-import?apply=1" \
+  -H "x-admin-token: $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  --data-binary @backend/data/backups/db_dev_<时间戳>.json
+```
+（prod 上 dry-run 的 `update` 数应只包含「dev 比 prod 新」的行；prod 已写入更新的行会被 skip。）
+
+**恢复 / 手工备份**：
+- 手工备份：`node backend/scripts/db_backup.js`，或 `curl -X POST -H "x-admin-token: $ADMIN_TOKEN" https://4jgxgyn55j.coze.site/api/admin/db-backup`（写 `db_backups` 一行 + 本地兜底文件）。
+- 恢复：`node backend/scripts/db_import.js <backup.json> --apply`（同库）；或对目标环境 POST `/api/admin/db-import?apply=1`。
+- `db_backups` 表里存了整份 `tables jsonb`（`select tables from db_backups where id=N` 即可取回备份 JSON）。
+
+**保留策略**：`db_backups` 表按 `created_at` 只留最近 **14** 行（超出的删除）；本地 `backend/data/backups/` 只清本脚本命名模式 `db_<env>_<时间戳>.json` 的旧文件，保留 14 份（`--keep` 可调）。`backend/data/backups/` 已在 `backend/.gitignore:30` 忽略，备份内容含用户邮箱**不得入库、不得打印**。
+
+**ADMIN_TOKEN**：平台环境变量（48 位 hex，主 agent 用 `coze code env set` 配置；沙箱 shell 里读不到 → 本地自测用临时 token 起服务验证）。仅用于 `/api/admin/*`；缺失时路由整体 404。
+
+**`x-admin-token` 必须经 5000 反代透传**：`scripts/web_static_server.js`（部署，`FORWARD_REQUEST_HEADERS`）与 `proxy_server.py`（本地预览）都已加入 `x-admin-token` / `X-Admin-Token`；漏掉时线上 `POST https://4jgxgyn55j.coze.site/api/admin/*` 一律 401（反代只透传白名单请求头）。`server.js` 的 CORS `allowedHeaders` 也加了 `X-Admin-Token`。

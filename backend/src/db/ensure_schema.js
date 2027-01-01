@@ -71,9 +71,25 @@ const DDL = {
       created_at timestamptz NOT NULL DEFAULT now()
     );
   `,
+  // 备份记录（每日定时备份 + admin 手工备份），见 AGENTS.md「数据迁移与备份」。
+  // 无 policy：RLS 开启后只有 service role / pg 直连可读写。
+  db_backups: `
+    CREATE TABLE IF NOT EXISTS public.db_backups (
+      id bigserial PRIMARY KEY,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      env text,
+      reason text NOT NULL DEFAULT 'scheduled',
+      total_rows integer NOT NULL DEFAULT 0,
+      md5 text,
+      meta jsonb NOT NULL DEFAULT '{}'::jsonb,
+      tables jsonb NOT NULL
+    );
+    ALTER TABLE public.db_backups ENABLE ROW LEVEL SECURITY;
+    CREATE INDEX IF NOT EXISTS idx_db_backups_created_at ON public.db_backups (created_at desc);
+  `,
 };
 
-const REQUIRED = ['profiles', 'game_saves', 'case_progress', 'legacy_password_hashes'];
+const REQUIRED = ['profiles', 'game_saves', 'case_progress', 'legacy_password_hashes', 'db_backups'];
 
 function dbUrl() {
   return process.env.PGDATABASE_URL || process.env.DATABASE_URL || process.env.SUPABASE_DB_URL || '';

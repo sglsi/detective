@@ -26,9 +26,14 @@ app.use(cors({
   // DELETE 必须在内：/api/saves/slot/:slot 删除接口（跨域时预检会问）
   methods: ['GET', 'POST', 'PUT', 'DELETE'],
   // X-Guest-ID 必须在内：游客身份就是靠这个头传的，缺了它浏览器预检直接把请求拦在门外
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Guest-ID'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Guest-ID', 'X-Admin-Token'],
 }));
 app.use(morgan('dev'));
+
+// 管理接口必须在全局 express.json(1mb) 之前挂：db-import 的 body 是一整份备份 JSON，
+// 需要独立放宽到 16mb；且挂在限流器之前，避免大流量导入消耗玩家配额。
+app.use('/api/admin', express.json({ limit: '16mb' }), require('./routes/admin_ops'));
+
 app.use(express.json({ limit: '1mb' }));
 
 // 只信任最近一跳代理（容器内的 proxy_server.py）：req.ip 取 X-Forwarded-For 的最后一跳，
@@ -90,6 +95,11 @@ async function startServer() {
     await require('./db/storage_guard').runStorageGuard();
   } catch (err) {
     console.error('  [storage-guard] WARN 校验失败（继续启动）:', err.message);
+  }
+  try {
+    require('./jobs/db_backup_job').startDbBackupJob();
+  } catch (err) {
+    console.error('  [db-backup-job] WARN 启动失败（继续启动）:', err.message);
   }
 
   app.listen(PORT, '0.0.0.0', () => {

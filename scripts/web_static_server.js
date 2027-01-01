@@ -70,6 +70,8 @@ const FORWARD_REQUEST_HEADERS = [
   'authorization',
   'accept',
   'x-guest-id',
+  // 管理接口鉴权头（/api/admin/*），漏掉它经 5000 反代的 admin 请求一律 401
+  'x-admin-token',
   'access-control-request-method',
   'access-control-request-headers',
 ];

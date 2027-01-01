@@ -110,7 +110,7 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
 
         # 透传关键请求头（X-Guest-ID 必须透传：游客身份是云端存档的归属键，
         # 漏掉后端只认令牌 → 游客存档一律 401）
-        for hdr in ["Content-Type", "Authorization", "Accept", "X-Guest-ID",
+        for hdr in ["Content-Type", "Authorization", "Accept", "X-Guest-ID", "X-Admin-Token",
                     "Access-Control-Request-Method", "Access-Control-Request-Headers"]:
             val = self.headers.get(hdr)
             if val:
