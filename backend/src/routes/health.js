@@ -13,6 +13,8 @@ router.get('/', (req, res) => {
       auth_register: 'POST /api/auth/register',
       auth_login: 'POST /api/auth/login',
       auth_guest: 'POST /api/auth/guest',
+      auth_refresh: 'POST /api/auth/refresh',
+      auth_me: 'GET  /api/auth/me',
       saves_list: 'GET  /api/saves',
       saves_upload: 'POST /api/saves',
       saves_download: 'GET  /api/saves/latest',

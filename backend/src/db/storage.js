@@ -310,7 +310,9 @@ class SQLiteStorage extends StorageAdapter {
     // 去同步云端存档/进度，但请求既无 Authorization 也无 X-Guest-ID，
     // 后端只能回 401「未提供认证令牌」（浏览器控制台一条红字）。
     const token = signJwt({ sub: id, email });
-    return { id, username: uname, email, token };
+    // refresh_token 与 token 同值：SQLite 模式没有独立续期能力（/api/auth/refresh 回 501），
+    // 这里只保持响应形状与 Supabase 一致，客户端会按「不可刷新」处理。
+    return { id, username: uname, email, token, refresh_token: token };
   }
 
   async loginUser({ email, password }) {
@@ -825,4 +827,39 @@ function isLocalMode() {
   return resolveStorageMode() === 'local';
 }
 
-module.exports = { StorageAdapter, SQLiteStorage, SupabaseStorage, getStorage, isLocalMode, hashPassword, verifyPassword, signJwt };
+// 令牌续期（POST /api/auth/refresh 的后端实现）。
+// 只有 Supabase 模式能真正续期：用 anon client 的 refreshSession 换新会话。
+// SQLite 模式的 refresh_token 是本地 JWT 哨兵，没有续期能力 → 501（客户端识别为
+// 「不可刷新」并走重新登录，而不是当成网络错误反复重试）。
+// 失败一律 401 且消息固定，绝不回显/记录 refresh_token 本身。
+async function refreshAuthSession(refreshToken) {
+  if (isLocalMode()) {
+    throw { status: 501, message: '当前存储模式不支持令牌续期，请重新登录' };
+  }
+  if (!refreshToken || typeof refreshToken !== 'string') {
+    throw { status: 401, message: '登录凭证已失效，请重新登录' };
+  }
+  const { getSupabaseAnon } = require('./supabase');
+  let session = null;
+  let user = null;
+  try {
+    const { data, error } = await getSupabaseAnon().auth.refreshSession({ refresh_token: refreshToken });
+    if (error || !data || !data.session || !data.session.access_token) {
+      throw { status: 401, message: '登录凭证已失效，请重新登录' };
+    }
+    session = data.session;
+    user = data.user || null;
+  } catch (e) {
+    if (e && e.status) throw e;
+    throw { status: 401, message: '登录凭证已失效，请重新登录' };
+  }
+  return {
+    token: session.access_token,
+    refresh_token: session.refresh_token || refreshToken,
+    expires_at: session.expires_at,
+    expires_in: session.expires_in,
+    user: { id: (user && user.id) || '', email: (user && user.email) || '' },
+  };
+}
+
+module.exports = { StorageAdapter, SQLiteStorage, SupabaseStorage, getStorage, isLocalMode, refreshAuthSession, hashPassword, verifyPassword, signJwt };

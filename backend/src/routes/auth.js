@@ -1,9 +1,9 @@
-// 认证路由: 注册 / 登录 / 游客
+// 认证路由: 注册 / 登录 / 游客 / 令牌续期
 const express = require('express');
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 const jwt = require('jsonwebtoken');
-const { getStorage, isLocalMode } = require('../db/storage');
+const { getStorage, isLocalMode, refreshAuthSession } = require('../db/storage');
 const { getSupabaseAnon } = require('../db/supabase');
 const { guestMiddleware, getSecret } = require('../middleware/auth');
 
@@ -22,6 +22,7 @@ router.post('/register', async (req, res) => {
     res.status(201).json({
       message: '注册成功',
       token: user.token,
+      refresh_token: user.refresh_token || '',
       user: { id: user.id, username: user.username, email: user.email },
       note: '注册即签发令牌，客户端可立即按登录用户使用云端存档/进度。',
     });
@@ -52,6 +53,31 @@ router.post('/login', async (req, res) => {
   } catch (err) {
     if (err.status) return res.status(err.status).json({ error: err.message });
     res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/auth/refresh — 用 refresh_token 换新会话（令牌续期）
+//
+// 客户端 access_token 过期（Supabase 默认 3600s）时带 refresh_token 来换一对新令牌，
+// 避免长局玩家中途被降级为游客。refresh_token 由后端转交 Supabase（anon client），
+// 客户端不需要也不持有任何 Supabase 凭据。
+// 501 = 当前存储模式（local/SQLite）不支持续期；401 = refresh_token 缺失或被拒。
+// 响应消息固定，不回显、不记录 refresh_token 本身。
+router.post('/refresh', async (req, res) => {
+  try {
+    const refreshToken = req.body && req.body.refresh_token;
+    const result = await refreshAuthSession(refreshToken);
+    res.json({
+      message: '令牌已刷新',
+      token: result.token,
+      refresh_token: result.refresh_token,
+      expires_at: result.expires_at,
+      expires_in: result.expires_in,
+      user: result.user,
+    });
+  } catch (err) {
+    if (err && err.status) return res.status(err.status).json({ error: err.message });
+    res.status(500).json({ error: '令牌续期失败，请重新登录' });
   }
 });
 

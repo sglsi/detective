@@ -30,7 +30,7 @@ STORAGE_MODE=local PORT=3000 node src/server.js >/tmp/ci_backend.log 2>&1 &
 SRV=$!
 for i in $(seq 1 30); do curl -s -o /dev/null http://localhost:3000/api/health 2>/dev/null && break; sleep 1; done
 if curl -s -o /dev/null http://localhost:3000/api/health 2>/dev/null; then
-  node tests/api_test.js >/tmp/ci_api.log 2>&1 && ok "api_test (20/20)" || { bad "api_test"; tail -15 /tmp/ci_api.log; }
+  node tests/api_test.js >/tmp/ci_api.log 2>&1 && ok "api_test (23/23)" || { bad "api_test"; tail -15 /tmp/ci_api.log; }
   node tests/tres_roundtrip.js >/tmp/ci_rt.log 2>&1 && ok "tres_roundtrip (8/8)" || { bad "tres_roundtrip"; tail -15 /tmp/ci_rt.log; }
   node tests/editor_integration.js >/tmp/ci_edit.log 2>&1 && ok "editor_integration" || { bad "editor_integration"; tail -15 /tmp/ci_edit.log; }
 else

@@ -65,6 +65,11 @@ const PENDING_MAX: int = 50
 ## 当前认证 token（JWT）
 var auth_token: String = ""
 
+## 令牌续期用的 refresh_token（由 AuthManager 在登录/注册/恢复会话/刷新成功时写入）。
+## 空串 = 不可刷新（旧 session.json、离线登录、游客、SQLite 模式都属这种情况），
+## 此时 401 直接走原有的降级路径，行为与续期功能上线前一致。
+var refresh_token: String = ""
+
 ## 游客 ID（UUID v4）
 var guest_id: String = ""
 
@@ -80,6 +85,10 @@ var requests_sent: int = 0
 signal connectivity_changed(online: bool)
 signal request_completed(endpoint: String, success: bool, data: Dictionary)
 signal auth_expired
+## 令牌续期成功（AuthManager 监听后写回 session.json）
+signal token_refreshed(token: String, refresh_token: String)
+## 单飞刷新结束（并发等待者用）
+signal _refresh_done(ok: bool)
 signal network_error(endpoint: String, error: String)
 signal queue_flushed(count: int)
 ## 补传/重试上传成功（slot, 服务端 updated_at, 上传 payload 的 timestamp）
@@ -280,6 +289,19 @@ func _perform_request(method: int, endpoint: String, body_dict: Dictionary, auth
 		_request_guest_identity_once()
 		return {"error": true, "message": "尚无可用身份（无令牌且无游客 ID），已跳过请求"}
 
+	var res = await _send_once(method, endpoint, body_dict, auth)
+	if int(res.get("code", 0)) != 401 or auth_token == "":
+		return res
+	# 401：先尝试用 refresh_token 续期，成功则用新令牌把原请求重试一次（只一次）。
+	if await refresh_auth_token():
+		var retry_res = await _send_once(method, endpoint, body_dict, auth)
+		if int(retry_res.get("code", 0)) != 401:
+			return retry_res
+		return _note_auth_failure(retry_res)
+	return _note_auth_failure(res)
+
+## 真正发出一次请求（不含 401 续期/重试逻辑，保证重试路径不会递归回 401 分支）
+func _send_once(method: int, endpoint: String, body_dict: Dictionary, auth: bool) -> Dictionary:
 	var url = _base() + endpoint + url_suffix
 	var headers = _build_headers(auth)
 	if not body_dict.is_empty():
@@ -294,7 +316,7 @@ func _perform_request(method: int, endpoint: String, body_dict: Dictionary, auth
 		# 同源（本机 localhost 经 serve_web.py 代理）下 HTTPRequest 可靠且无 CORS 问题；
 		# 跨域（沙箱预览）下 HTTPRequest 受 CORS 限制会失败/回调丢失，_web_request 内部
 		# 会自动降级到 _web_fetch（浏览器原生 fetch + 沙箱查询串路由）。
-		return _note_auth_failure(await _web_request(method, url, headers, body_str))
+		return await _web_request(method, url, headers, body_str)
 
 	var http = HTTPRequest.new()
 	add_child(http)
@@ -303,7 +325,57 @@ func _perform_request(method: int, endpoint: String, body_dict: Dictionary, auth
 	if err != OK:
 		http.queue_free()
 		return {"error": true, "message": "请求发送失败: " + str(err)}
-	return _note_auth_failure(await _wait_for_response(http))
+	return await _wait_for_response(http)
+
+## 是否具备续期能力（持有 refresh_token）
+func has_refresh_token() -> bool:
+	return refresh_token != ""
+
+## 登录/注册/恢复会话写入会话令牌时统一走这里：同时解除「坏令牌已上报」去重，
+## 否则服务端再次发下同一枚令牌值时 401 会被去重吞掉（不清令牌也不广播失效）。
+func set_auth_session(token: String, new_refresh_token: String = "") -> void:
+	auth_token = token
+	refresh_token = new_refresh_token
+	_reported_bad_token = ""
+
+## 单飞续期：同一时刻只发出一次 POST /api/auth/refresh，并发到达的 401 共用这一次的结果。
+## 返回 true = 已拿到新的可用令牌（auth_token 已更新）；false = 不可刷新或刷新失败。
+func refresh_auth_token() -> bool:
+	if refresh_token == "":
+		return false
+	if _refresh_in_flight:
+		var waited_ok = await _refresh_done
+		return bool(waited_ok) and auth_token != ""
+	_refresh_in_flight = true
+	var ok := await _request_refresh()
+	_refresh_in_flight = false
+	_refresh_done.emit(ok)
+	return ok and auth_token != ""
+
+## 发出续期请求并更新内存令牌（只在 refresh_auth_token 的单飞临界区内调用）
+func _request_refresh() -> bool:
+	var rt := refresh_token
+	if rt == "":
+		return false
+	# 注意：走 _send_once（不走 _perform_request），续期请求自身的 401 不会再次触发续期
+	var res = await _send_once(HTTPClient.METHOD_POST, "/api/auth/refresh", {"refresh_token": rt}, false)
+	if res.get("error", false):
+		# 401（refresh_token 被拒）/ 501（当前存储模式不支持续期）/ 网络错误 → 统一降级重新登录
+		print("[APIManager] 令牌续期失败 (code=", int(res.get("code", 0)), ")，走重新登录")
+		return false
+	var data = res.get("data", {})
+	var new_token := str(data.get("token", ""))
+	if new_token == "":
+		print("[APIManager] 令牌续期响应缺少 token，走重新登录")
+		return false
+	auth_token = new_token
+	var new_rt := str(data.get("refresh_token", ""))
+	if new_rt != "":
+		refresh_token = new_rt
+	_reported_bad_token = ""
+	token_refreshed.emit(auth_token, refresh_token)
+	print("[APIManager] 令牌续期成功")
+	return true
 
 ## 令牌失效自愈（所有请求的统一出口）
 ##
@@ -316,6 +388,9 @@ func _perform_request(method: int, endpoint: String, body_dict: Dictionary, auth
 ## 清会话、降级游客、重试。按「令牌值」去重，同一枚坏令牌只广播一次（避免刷屏），
 ## 换新令牌后自动重新武装。
 var _reported_bad_token: String = ""
+
+## 单飞续期锁：true 时其他 401 等待本次续期结果，不再另发 refresh 请求
+var _refresh_in_flight: bool = false
 
 func _note_auth_failure(res: Dictionary) -> Dictionary:
 	if int(res.get("code", 0)) != 401:
@@ -641,7 +716,7 @@ func login_user(email: String, password: String) -> Dictionary:
 	if not response.get("error", true) and response.has("data"):
 		var data = response["data"]
 		if data.has("token"):
-			auth_token = data["token"]
+			set_auth_session(str(data["token"]), str(data.get("refresh_token", "")))
 			print("[APIManager] 登录成功, token已保存")
 	
 	request_completed.emit("login", not response.get("error", true), response)
@@ -673,6 +748,8 @@ func create_guest_session() -> Dictionary:
 ## 清除认证状态
 func clear_auth() -> void:
 	auth_token = ""
+	refresh_token = ""
+	_reported_bad_token = ""
 	_guest_requested = false   # 允许重新补建游客身份
 	# 游客 id 保持不变：它是云端存档的归属键，清掉就等于丢掉自己的存档空间。
 	# 但离线队列里旧账号的写入必须丢弃：登出后 guest_id 仍在（_has_identity() 为真），
@@ -777,12 +854,22 @@ func get_current_user() -> Dictionary:
 
 # ============ 离线队列 ============
 
+## 当前身份的稳定归属键（离线队列项按此归属）。取不到时返回 ""（视为无归属）。
+func _current_queue_owner() -> String:
+	var am = get_node_or_null("/root/AuthManager")
+	if am != null and am.has_method("current_owner_key"):
+		return str(am.current_owner_key())
+	return ""
+
 ## 将请求加入离线队列（立即落盘）
 func _queue_request(request_type: String, data: Dictionary) -> void:
 	pending_requests.append({
 		"type": request_type,
 		"data": data,
 		"timestamp": Time.get_unix_time_from_system(),
+		# 归属身份：回放时若身份已变（登录过期降级游客 / 换号），该项暂停回放而不是
+		# 拿游客身份把登录用户的存档写进游客空间
+		"owner": _current_queue_owner(),
 	})
 	_normalize_queue()
 	_save_pending_queue()
@@ -993,6 +1080,12 @@ func flush_pending() -> void:
 		# 回放前守卫：既无令牌又无游客身份时，任何鉴权接口都必然 401。
 		# 此时把请求留在队列里等身份就绪，避免每次重连都刷一轮 401。
 		if not _has_identity():
+			pending_requests.append(req)
+			continue
+		# 归属守卫：队列项属于别的身份（登录过期降级游客 / 换了账号）→ 暂停回放并保留，
+		# 等原身份回来再补传。旧队列项无 owner 字段时按原行为放行（向后兼容）。
+		var owner := str(req.get("owner", ""))
+		if owner != "" and owner != _current_queue_owner():
 			pending_requests.append(req)
 			continue
 

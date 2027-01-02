@@ -1699,3 +1699,43 @@ curl -sS -X POST "https://4jgxgyn55j.coze.site/api/admin/db-import?apply=1" \
 **ADMIN_TOKEN**：平台环境变量（48 位 hex，主 agent 用 `coze code env set` 配置；沙箱 shell 里读不到 → 本地自测用临时 token 起服务验证）。仅用于 `/api/admin/*`；缺失时路由整体 404。
 
 **`x-admin-token` 必须经 5000 反代透传**：`scripts/web_static_server.js`（部署，`FORWARD_REQUEST_HEADERS`）与 `proxy_server.py`（本地预览）都已加入 `x-admin-token` / `X-Admin-Token`；漏掉时线上 `POST https://4jgxgyn55j.coze.site/api/admin/*` 一律 401（反代只透传白名单请求头）。`server.js` 的 CORS `allowedHeaders` 也加了 `X-Admin-Token`。
+
+## 令牌续期（方案 A：后端转发 + 场景内过期兜底，2027-01-02）
+
+**背景**：Supabase access_token 默认 3600s 过期；长局玩家中途 token 过期 → 所有带 token 请求 401 → `handle_auth_expired` 静默降级游客，玩家不知情（进度写进游客空间）。方案 A：后端转发续期，客户端不内嵌任何 Supabase 凭据（不直连 Supabase、不内嵌 anon key）。
+
+**后端**：
+- `storage.js` 新增导出 `refreshAuthSession(refreshToken)`：`isLocalMode()` → throw `{status:501}`（不可刷新）；缺参/被拒/无 session → throw `{status:401, message:'登录凭证已失效，请重新登录'}`；成功走 `getSupabaseAnon().auth.refreshSession({refresh_token})` 返回 `{token, refresh_token, expires_at, expires_in, user:{id,email}}`。
+- `routes/auth.js` 新增 `POST /api/auth/refresh`（body `{refresh_token}`，成功 `{message:'令牌已刷新', token, refresh_token, expires_at, expires_in, user}`，`err.status` → 对应状态码，其他 → 500「令牌续期失败，请重新登录」）。**501 = 当前存储模式不支持续期**（客户端据此判定「不可刷新」不重试）；401 = 缺参/被拒。消息固定，**不回显/不记录 refresh_token 与 token**。
+- `register` 响应补透传 `refresh_token`（`user.refresh_token || ''`）；SQLite `registerUser` 返回 `refresh_token: token` 同值哨兵（保持形状一致，续期恒 501）。
+- `routes/health.js` 端点表加 `auth_refresh` / `auth_me`。
+
+**客户端 `autoload/api_manager.gd`**：
+- 新增 `refresh_token` 字段、`token_refreshed(token, refresh_token)` 信号、`_refresh_in_flight` + `_refresh_done(ok)` 信号（**单飞**：并发多个 401 只发 1 次 refresh，其余 await 同一结果）。
+- `_perform_request` 拆出 `_send_once`：401 且 `auth_token != ""` → `await refresh_auth_token()` → 成功则重试 `_send_once` **一次**（重试仍 401 走 `_note_auth_failure`）；刷新失败（401/501/网络）→ 走现有 `_note_auth_failure` 降级路径，行为不变。
+- `_request_refresh()` 走 `_send_once(..., "/api/auth/refresh", {"refresh_token": rt}, false)`（不走 `_perform_request`，防递归）；成功更新 `auth_token/refresh_token`、清 `_reported_bad_token`、emit `token_refreshed`。
+- 新增 `set_auth_session(token, new_refresh_token="")`（登录/注册/恢复会话统一写入并**重置 `_reported_bad_token`**——否则同值 token 重新登录后 401 会被去重吞掉）；`login_user`/`clear_auth` 相应调整。
+
+**客户端 `autoload/auth_manager.gd`**：
+- 新增 `session_refresh_token`，登录/注册/刷新（`_on_token_refreshed`）都写入 `user://session.json` 的 `refresh_token` 字段；`_restore_session` 兼容旧文件（无字段 → 空串 → 不可刷新，不报错）；`logout`/`handle_auth_expired` 清掉。
+- `_verify_restored_session`：me 返回 `valid:false` 且 `APIManager.has_refresh_token()` → 先 `await refresh_auth_token()`，成功则保持登录态（不再直接降级）。
+- `handle_auth_expired` 消息改为「登录已过期，请重新登录」。
+- 新增 `current_owner_key()`：登录 `"user:" + email`，游客 `"guest:" + guest_id`，否则 `""`。
+
+**降级后离线队列不身份错位**：`_queue_request` 给每项写 `"owner": _current_queue_owner()`（取 `AuthManager.current_owner_key()`）；`flush_pending` 逐项校验 owner，**不匹配的项原地保留不重放**（`pending_requests.append(req); continue`），空 owner 兼容旧队列。效果：登录用户排队项在降级游客期间不会被游客身份重放（进度不会写进游客空间），重新登录后照常补传。
+
+**场景内过期提示**：`scripts/ui/notification.gd` `_ready` 连接 `AuthManager.session_expired` → `_on_session_expired`：`_display(消息 + "（当前进度已保留，重新登录后可继续云存档）", 8.0, WARN_COLOR)`（消息空时回退「登录已过期，请重新登录」）。主菜单原有 `main_menu.gd` 连接不变。降级不清内存进度。
+
+**测试设施**：
+- `tools/mock_backend.py`：`STATE["auth"]`（`expired_tokens` / `refresh_mode` ok|reject|501 / `new_token` / `new_refresh` / `delay_ms` / `refresh_calls`）+ `POST /mock/auth` 控制端点 + `POST /api/auth/refresh` + `POST /api/auth/register` + `GET /api/auth/me` 过期返 `valid:false` + `/api/saves`、`/api/progress`（含新增 `do_PUT`）过期返 401；`/mock/reset` 重置 auth。
+- 新探针 `godot_project/tools/t_token_refresh.gd`（42 断言）：T1 登录保存 refresh_token / T2 401→刷新→重试成功+时序 / T3 只重试一次无死循环 / T4 刷新被拒→降级+内存进度保留+场景内提示 / T5 501→降级不重试 / T6 并发 5 个 401 只 1 次 refresh / T7 register 保存 refresh_token / T8 旧 session.json 兼容 / T9 队列归属不身份错位。探针 base_url 指 mock、清 `auth_token/guest_id/is_online`，并备份/还原 `user://` 下 session.json、pending_requests.json、guest_identity.json、pending_slot_deletes.json。
+- `backend/tests/api_test.js` 新增 3 用例（register 透传 refresh_token、refresh 缺参被拒且不回显令牌、local 模式 501），总数 20 → 23；`scripts/run_ci.sh` 标签同步为 `api_test (23/23)`。
+
+**验证（2027-01-02）**：
+- `t_token_refresh` 42/42；`bash scripts/run_ci.sh` 31 通过 / 1 跳过 / 0 失败（api_test 23/23）。
+- 回归：`t_guest_gate` 46/46、`t_save_slot_target` 17/17、`t_logout_reset` 90/90、`t_probe_menu_login` 4/4、`t_probe_login_choice` cloud 6/0 与 cancel 7/0；**`t_probe_login_choice` branch=local 有 1 项 FAIL（"保留当前进度：云端槽位 0 未被覆盖"）为既有缺陷**（`git stash` 到干净 HEAD 复现同样失败），非本次改动引入。
+- 后端本地模式实测：`/api/auth/refresh` → 501、register 带 `refresh_token`。
+- 真实库 `game_saves` 仍 5 行 / 1 guest / latest `2026-12-15 10:40:06.716`（探针全程未写真实库）。
+- 重导 Web 构建：`index.pck` 159,796,108 B @ 2027-01-02 09:06（SCRIPT ERROR=0），`inject_pck_version.py 20270102090650`；pck 内可搜到 `/api/auth/refresh`（2）、「登录已过期，请重新登录」（3）、「当前进度已保留」（1）。`deploy_artifacts/` 镜像同步刷新：wasm sha256 未变 `35116f68…01277`，pck sha256 `d30f371d…fa219`（分片 part-000..004，多出 45,324 B 的 part-004；`cat part-*` 拼接 sha 一致）。
+- 隔离后端 3100 + proxy 5080：`t_deploy_web_build` 7/7（`DEPLOY_WEB_BUILD_OK`）、`t_cloud_payload_roundtrip` 25/0（`CLOUD_PAYLOAD_ROUNDTRIP_OK`）。预览 5000 已服务新 pck（`/` → `/index.html?v=20270102090650`，`index.pck` Content-Length 159,796,108）。
+- 备份：`backups/token_refresh_20270102_085332/`（已加 `.gitignore` 的 `/backups/token_refresh_*/`，不入库）。

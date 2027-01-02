@@ -14,6 +14,9 @@ enum AuthState {
 var current_auth_state: AuthState = AuthState.GUEST
 var user_data: Dictionary = {}
 var session_token: String = ""
+## 令牌续期用的 refresh_token（与 token 同存于 user://session.json）。
+## 空串 = 不可刷新（旧 session.json 没有该字段、离线登录、游客）——401 直接降级重新登录。
+var session_refresh_token: String = ""
 
 ## 启动时从 session.json 恢复的令牌是否尚未经服务端校验（见 _verify_restored_session）
 var _session_pending_verify: bool = false
@@ -42,6 +45,8 @@ func _ready() -> void:
 		APIManager.connectivity_changed.connect(_on_connectivity_changed)
 		# 令牌被服务端拒绝（401）时统一降级，避免带着失效令牌请求所有接口
 		APIManager.auth_expired.connect(_on_auth_expired)
+		# 令牌续期成功 → 把新令牌写回 session.json，保持内存态与磁盘一致
+		APIManager.token_refreshed.connect(_on_token_refreshed)
 	
 	# 关键修复：自动恢复上次登录的本地账号会话。
 	# 若不恢复，重载/重启后 AuthManager 会退化为游客(guest)，导致存档落入共享
@@ -97,6 +102,12 @@ func _verify_restored_session() -> void:
 	if bool(identity.get("valid", false)):
 		print("[AuthManager] 在线会话校验通过: ", identity.get("email", user_data.get("email", "")))
 		return
+	# 令牌可能只是 access_token 过期：有 refresh_token 时先续期一次，成功即保持登录态
+	if APIManager and APIManager.has_refresh_token():
+		var refreshed: bool = await APIManager.refresh_auth_token()
+		if refreshed:
+			print("[AuthManager] 在线会话已通过 refresh_token 续期，保持登录态")
+			return
 	print("[AuthManager] 服务端判定本地令牌已失效 → 降级为游客")
 	handle_auth_expired()
 
@@ -108,7 +119,9 @@ func _on_auth_expired() -> void:
 func handle_auth_expired() -> void:
 	if APIManager:
 		APIManager.auth_token = ""
+		APIManager.refresh_token = ""
 	session_token = ""
+	session_refresh_token = ""
 	_session_pending_verify = false
 	var was_authenticated := current_auth_state != AuthState.GUEST
 	if was_authenticated:
@@ -124,12 +137,20 @@ func handle_auth_expired() -> void:
 		_clear_session()
 		auth_state_changed.emit(AuthState.LOGGED_IN, current_auth_state)
 		print("[AuthManager] 登录状态已失效（令牌被服务端拒绝），已降级为游客")
-		session_expired.emit("登录状态已失效，请重新登录")
+		session_expired.emit("登录已过期，请重新登录")
 	else:
 		_clear_session()
 	# 降级后按游客身份建立会话，保证后续接口仍可用
 	if APIManager and APIManager.is_online and APIManager.guest_id == "":
 		_init_guest_session()
+
+## 令牌续期成功（APIManager 单飞刷新后广播）：同步内存态并写回 session.json
+func _on_token_refreshed(token: String, refresh_token: String) -> void:
+	session_token = token
+	session_refresh_token = refresh_token
+	if APIManager:
+		APIManager.refresh_token = refresh_token
+	_save_session()
 
 # ============ 状态查询 ============
 
@@ -149,6 +170,17 @@ func get_username() -> String:
 		return user_data.get("username", "侦探")
 	return "游客侦探"
 
+## 当前身份的稳定归属键：离线队列项按此归属，登录过期降级游客 / 换号后
+## 不拿新身份去重放旧身份排队的存档写入（见 APIManager.flush_pending）。
+## 登录用户用邮箱（登录、恢复会话、续期后都不变）；游客用稳定 guest_id。
+func current_owner_key() -> String:
+	if is_authenticated():
+		var email := str(user_data.get("email", ""))
+		return "user:" + email if email != "" else "user:"
+	if APIManager and APIManager.guest_id != "":
+		return "guest:" + APIManager.guest_id
+	return ""
+
 # ============ 注册流程 ============
 
 ## 注册新用户
@@ -167,7 +199,7 @@ func register(username: String, email: String, password: String, phone: String =
 		var result = await APIManager.register_user(email, password, username, phone)
 		if not result.get("error", true):
 			var body: Dictionary = result.get("data", {})
-			_on_registration_success(body.get("user", {}), str(body.get("token", "")))
+			_on_registration_success(body.get("user", {}), str(body.get("token", "")), str(body.get("refresh_token", "")))
 		else:
 			_on_auth_failed("register", result.get("message", "注册失败"))
 	else:
@@ -182,19 +214,22 @@ func register(username: String, email: String, password: String, phone: String =
 ## ⚠️ 若拿不到令牌却把 is_guest 置 false，客户端就会「自认注册用户、却无任何凭据」：
 ##    save_to_slot 会按注册用户去镜像云端存档 → 请求既无 Authorization 也无
 ##    X-Guest-ID → 后端 401「未提供认证令牌」。故此处必须显式区分两种情况。
-func _on_registration_success(user: Dictionary, token: String = "") -> void:
+func _on_registration_success(user: Dictionary, token: String = "", refresh_token: String = "") -> void:
 	var prev_state = current_auth_state
 	current_auth_state = AuthState.REGISTERED
 	
 	user_data.merge(user, true)  # 覆盖式合并：重新登录后切换到新账号，避免停留在旧账号 id（串档根因）
+	session_refresh_token = refresh_token if token != "" else ""
 	if token != "":
 		session_token = token
 		if APIManager:
-			APIManager.auth_token = token
+			APIManager.set_auth_session(token, session_refresh_token)
 	else:
 		# 离线/无令牌注册：保留本地账号身份（用于本地存档命名空间，防串档），
 		# 但不具备云端能力 —— 云端调用一律由 has_auth_token() 拦下。
 		session_token = ""
+		if APIManager:
+			APIManager.refresh_token = ""
 		print("[AuthManager] 注册成功但未获得令牌（离线模式），本次不具备云端同步能力")
 	# 防御：Web 构建中 GameManager 单例若尚未就绪，赋值时抛错会阻断下方信号发射，
 	# 导致面板永久卡在“正在提交…”。先判空再访问。
@@ -235,6 +270,9 @@ func _on_login_success(data: Dictionary) -> void:
 	var user = data.get("user", {})
 	user_data.merge(user, true)  # 覆盖式合并：重新登录后切换到新账号（避免停留在旧账号 id → 串档）
 	session_token = data.get("token", "")
+	session_refresh_token = str(data.get("refresh_token", "")) if session_token != "" else ""
+	if APIManager:
+		APIManager.set_auth_session(session_token, session_refresh_token)
 	if GameManager:
 		GameManager.is_guest = false
 	_save_session()  # 记住本次登录，便于下次启动自动恢复（防串档/账号消失）
@@ -295,6 +333,7 @@ func _save_session() -> void:
 		f.store_string(JSON.stringify({
 			"email": email,
 			"token": session_token,
+			"refresh_token": session_refresh_token,
 			"mode": "online" if APIManager.is_online else "local"
 		}))
 		f.close()
@@ -320,6 +359,7 @@ func _restore_session() -> void:
 	if email.is_empty() and data.get("token", "") == "":
 		return
 	var tok: String = data.get("token", "")
+	session_refresh_token = ""
 	# 哨兵值守卫：离线本地登录曾把字面量 "local" 写进 token 字段，它不可能是服务端签发的
 	# 令牌 —— 带上去只会让所有接口 401（见 APIManager._note_auth_failure 的说明），
 	# 因此只按"离线本地账号"恢复，绝不写入 APIManager.auth_token。
@@ -327,7 +367,9 @@ func _restore_session() -> void:
 		user_data = {"email": email, "username": data.get("username", email)}
 		current_auth_state = AuthState.LOGGED_IN
 		session_token = tok
-		APIManager.auth_token = tok
+		# 旧 session.json 没有 refresh_token 字段 → 空串，按「不可刷新」处理（不报错）
+		session_refresh_token = str(data.get("refresh_token", ""))
+		APIManager.set_auth_session(tok, session_refresh_token)
 		if GameManager:
 			GameManager.is_guest = false
 		# 先标为「待校验」：联网后由 _verify_restored_session() 向 /api/auth/me 确认
@@ -383,6 +425,7 @@ func logout() -> void:
 	current_auth_state = AuthState.GUEST
 	user_data.clear()
 	session_token = ""
+	session_refresh_token = ""
 	_clear_session()  # 主动退出登录：清除记住的会话（但 accounts.json 中的账号本身绝不删除）
 	if GameManager:
 		GameManager.is_guest = true

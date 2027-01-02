@@ -48,6 +48,10 @@ func _ready() -> void:
 	# 存档只写进本机而 UI 照旧提示「已保存」。
 	if SaveManager and SaveManager.has_signal("save_sync_failed"):
 		SaveManager.save_sync_failed.connect(_on_save_sync_failed)
+	# 登录过期必须在任何场景都看得见：原先只有主菜单接了 session_expired，
+	# 场景内是静默降级为游客（云端存档/自动存档停摆而玩家毫无察觉）。
+	if AuthManager and AuthManager.has_signal("session_expired"):
+		AuthManager.session_expired.connect(_on_session_expired)
 
 func show_notification(message: String, duration: float = 2.5) -> void:
 	_display(message, duration, TEXT_COLOR)
@@ -63,6 +67,13 @@ func _on_save_sync_failed(_error: String = "") -> void:
 	_last_sync_fail_toast_ms = now
 	sync_fail_toasts += 1
 	_display("云端同步失败，进度已保存在本机", 4.0, WARN_COLOR)
+
+## 登录过期（已降级游客）：明确提示重新登录；内存进度由 AuthManager 保留不清空
+func _on_session_expired(message: String = "") -> void:
+	var msg := message.strip_edges()
+	if msg == "":
+		msg = "登录已过期，请重新登录"
+	_display(msg + "（当前进度已保留，重新登录后可继续云存档）", 8.0, WARN_COLOR)
 
 func _display(message: String, duration: float, color: Color) -> void:
 	if not is_instance_valid(_label):

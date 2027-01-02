@@ -170,6 +170,38 @@ async function runTests() {
     log('info', `登录成功: ${data.user.username}`);
   });
 
+  // ---- 4.5 令牌续期 (Token Refresh) ----
+  log('header', '4.5 令牌续期 (Token Refresh)');
+
+  await test('POST /api/auth/register 响应透传 refresh_token', async () => {
+    const email = `test_refresh_${Date.now()}@sherlock.com`;
+    const { status, data } = await request('POST', '/api/auth/register', {
+      email,
+      password: 'TestPass123!',
+      username: `刷新测试_${Date.now()}`,
+    });
+    assertEq(status, 201, `注册应返回 201，实际 ${status}`);
+    assert(typeof data.refresh_token === 'string' && data.refresh_token.length > 0, '应返回 refresh_token');
+  });
+
+  await test('POST /api/auth/refresh 缺少 refresh_token 被拒且不回显令牌', async () => {
+    const { status, data } = await request('POST', '/api/auth/refresh', {});
+    assert([401, 501].includes(status), `期望 401（缺参）或 501（本地模式），实际 ${status}`);
+    assert(data.error, '应返回错误信息');
+  });
+
+  await test('POST /api/auth/refresh 本地模式 501（不可刷新）', async () => {
+    const { status, data } = await request('POST', '/api/auth/refresh', { refresh_token: authToken });
+    const isLocal = (process.env.STORAGE_MODE || '').toLowerCase() === 'local';
+    if (isLocal) {
+      assertEq(status, 501, `本地模式应返回 501，实际 ${status}`);
+      assert(String(data.error || '').indexOf('不支持') >= 0, '应提示不支持令牌续期');
+    } else {
+      assert([200, 401, 501].includes(status), `状态码应为 200/401/501，实际 ${status}`);
+    }
+    assert(!JSON.stringify(data).includes(authToken), '响应体不得回显 refresh_token');
+  });
+
   // ---- 5. 认证中间件 ----
   log('header', '5. 认证中间件 (Auth Middleware)');
 
