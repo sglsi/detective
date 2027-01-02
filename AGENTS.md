@@ -1739,3 +1739,20 @@ curl -sS -X POST "https://4jgxgyn55j.coze.site/api/admin/db-import?apply=1" \
 - 重导 Web 构建：`index.pck` 159,796,108 B @ 2027-01-02 09:06（SCRIPT ERROR=0），`inject_pck_version.py 20270102090650`；pck 内可搜到 `/api/auth/refresh`（2）、「登录已过期，请重新登录」（3）、「当前进度已保留」（1）。`deploy_artifacts/` 镜像同步刷新：wasm sha256 未变 `35116f68…01277`，pck sha256 `d30f371d…fa219`（分片 part-000..004，多出 45,324 B 的 part-004；`cat part-*` 拼接 sha 一致）。
 - 隔离后端 3100 + proxy 5080：`t_deploy_web_build` 7/7（`DEPLOY_WEB_BUILD_OK`）、`t_cloud_payload_roundtrip` 25/0（`CLOUD_PAYLOAD_ROUNDTRIP_OK`）。预览 5000 已服务新 pck（`/` → `/index.html?v=20270102090650`，`index.pck` Content-Length 159,796,108）。
 - 备份：`backups/token_refresh_20270102_085332/`（已加 `.gitignore` 的 `/backups/token_refresh_*/`，不入库）。
+
+### 真实 Supabase 续期链路端到端验证（dev，2027-01-02）
+
+**流程**（经 5000 反代 → dev 后端 3000 → dev Supabase；临时账号 `tokentest*_20270102@example.com`，验完已用 admin `deleteUser` 清理）：
+- `POST /api/auth/register` → **201**，响应含 `refresh_token`（12 位字母数字，非 JWT；`token` 801 字符 JWT）；`profiles` 自动插 1 行。
+- `POST /api/auth/login` → **200**，返回 `token` + `refresh_token`（与注册返回的 refresh_token 不同）。
+- `POST /api/auth/refresh` → **200**，返回 `token`（与旧 token 不同，需间隔 ≥1s 使 `iat` 变化）、`refresh_token`（已轮换）、`expires_in=3600`、`expires_at`、`user.email`。
+- 新 token `GET /api/auth/me` → **200** `{valid:true, user_id, email, is_guest:false}`（注意 /me 字段在顶层，不是 `user.email`）。
+- 垃圾 refresh_token / 缺参 → **401** `{error:'登录凭证已失效，请重新登录'}`，无 500。
+
+**平台行为差异（重要）**：**旧 refresh_token 重放不会被拒**——dev Supabase 网关的 refresh 是「幂等句柄」语义：用旧 rt 再刷返回 200，且返回的 `refresh_token` 就是当前活跃的那个（即最新轮换值），0s / 16s / 65s 后重放结果一致，活跃 rt 仍可用。**不是严格 single-use 轮换**（与 vanilla GoTrue 的 reuse interval 不同）。
+- 评估过在后端加「单次使用」校验（按 user_id 记录当前 rt 哈希、拒绝非最新值）：**未采用**——多标签页/多设备各自持有旧 rt 时会被误判为重放而强制掉线（客户端单飞锁只在单实例内生效），而平台本身是故意容忍复用的。
+- 因此「拿旧 refresh_token 再刷应 401」这条验收预期在平台侧不成立；401 分支实际只覆盖「未知/伪造/缺失」。安全性影响：旧 rt 在会话存活期内一直可用（上游策略，后端无法改变）。
+
+**日志**：401 / 501 分支抽样确认日志只有 morgan 行（`POST /api/auth/refresh 401 …`），无 `eyJ`、无 `refresh_token` 字样、无 sentinel token（`/tmp/coze-backend.log` 与 local 模式 3199 日志均 0 命中）。
+
+**清理后基线**：`profiles` 1 / `game_saves` 5（guest 1）/ latest `2026-12-15 10:40:06.716+08` / `case_progress` 1 / `auth.users` 3；tokentest* 残留 0。
